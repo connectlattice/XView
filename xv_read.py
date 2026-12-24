@@ -19,7 +19,7 @@ EXCEL = (".xlsx", ".xlsm", ".xls")
 SUPPORTED = (".ras", ".rasx", ".xrdml", ".brml", ".raw") + TEXT + EXCEL
 WAVELENGTHS = {"Cu": (1.540593, 1.544414), "Co": (1.788996, 1.792835), "Mo": (0.709317, 0.713607),
                "Cr": (2.289746, 2.293652), "Fe": (1.936041, 1.939973), "Ag": (0.559422, 0.563813)}
-KINDS = {"XRD": "XRD", "XRR": "XRR", "RC": "Rocking curve"}
+KINDS = {"XRD": "XRD", "XRR": "XRR", "RC": "Rocking curve", "PHI": "Phi scan"}
 MAX_SCANS = 40            # more scans in one file are a map
 
 
@@ -34,7 +34,7 @@ class Scan:
     x: np.ndarray                       # degrees: 2θ, or ω (φ, χ) for a rocking curve
     y: np.ndarray                       # corrected for the attenuator
     axis: str = ""                      # "2T", "OM", "PHI", "CHI", or "" when the file does not say
-    kind: str = "XRD"                   # "XRD", "XRR", "RC"
+    kind: str = "XRD"                   # "XRD", "XRR", "RC" (rocking curve), "PHI"
     unit: str = ""                      # "counts", "cps" or "" (unknown)
     time: float | np.ndarray | None = None          # seconds per point
     lam: float | None = None            # Kα1 in Å
@@ -79,9 +79,10 @@ def name_hint(name):
     """(kind, axis) that a file name suggests."""
     n = name.lower()
     n = re.sub(r"\.\w+$", "", n)
-    axis = axis_of(n) if re.search(r"theta|omega|gonio|2th", n) else ""
-    if not axis and (m := re.search(r"(?<![a-z])(phi|chi)(?![a-z])", n)):
-        axis = m[1].upper()
+    axis = axis_of(n) if re.search(r"theta|gonio|2th", n) else ""
+    words = re.findall(r"omega|(?<![a-z])(?:phi|chi)(?![a-z])", n)
+    if axis != "2T" and words:                      # the last one counts: "film-phi_Chi" is the χ scan made to set up a φ scan
+        axis = {"omega": "OM"}.get(words[-1], words[-1].upper())
     if re.search(r"(?<![a-z])xrr(?![a-z])|reflectiv", n):
         return "XRR", axis
     if re.search(r"(?<![a-z])rc(?![a-z])|rocking", n):
@@ -93,8 +94,10 @@ def find_kind(scan):
     hint, axis = name_hint(scan.path.name)
     if not scan.axis:
         scan.axis = axis
-    if scan.axis in ("OM", "PHI", "CHI"):
+    if scan.axis in ("OM", "CHI"):
         return "RC"
+    if scan.axis == "PHI":
+        return "PHI"
     if hint == "RC" and scan.axis != "2T":
         scan.axis = "OM"
         if scan.x_omega is not None:

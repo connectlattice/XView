@@ -20,7 +20,9 @@ def scan_columns(name, r):
     """Measured data and fit of one measurement, at the measured angles"""
     x = pp.AXIS.get(r.axis, "Angle (°)").split(" (")[0]
     out = [(x, "°", name, r.x), ("Intensity", r.unit, name, r.y)]
-    if r.kind == "XRD" and r.fits:
+    if r.smooth is not None:
+        out.append(("Smoothed", r.unit, name, r.smooth))
+    if r.kind in ("XRD", "PHI") and r.fits:
         y = np.full(len(r.x), np.nan)
         for a, b in r.fits:
             m = (r.x >= a[0] - 1e-9) & (r.x <= a[-1] + 1e-9)
@@ -42,13 +44,13 @@ def origin_tables(groups, views):
     for kind, items in groups.items():
         if not items:
             continue
-        v, sheet = views[kind], {"RC": "Rocking"}.get(kind, kind)
+        v, sheet = views[kind], {"RC": "Rocking", "PHI": "Phi"}.get(kind, kind)
         out.append((sheet, [c for name, r in items for c in scan_columns(name, r)]))
         columns = []
         for i, (name, r) in enumerate(items):
-            text, unit = pp.x_label([r], v).split(" (")[0], "1/Å" if v.x == "q" and kind != "RC" else "°"
+            text, unit = pp.x_label([r], v).split(" (")[0], "1/Å" if v.x == "q" and kind in ("XRD", "XRR") else "°"
             columns += [(text, unit, name, pp.shown_x(r, v, r.x)),
-                        ("Plotted intensity", "a.u.", name, pp.shown_y(r, v, r.x, r.y, pp.factor(r, v, i, True)))]
+                        ("Plotted intensity", "a.u.", name, pp.shown_y(r, v, r.x, pp.curve_of(r), pp.factor(r, v, i, True) if kind != "PHI" else (1.0, 0.0)))]
         out.append((f"{sheet}_as_plotted", columns))
         if kind == "XRR":
             columns = [c for name, r in items if r.fft for c in (("Thickness", "nm", name, r.fft[0]), ("Strength", "a.u.", name, r.fft[1]))]
@@ -93,6 +95,14 @@ def save_csv(columns, path):
         f.write(",".join(c[0] + (f" ({c[1]})" if c[1] else "") for c in columns) + "\r\n")
         for row in list(_rows(columns))[3:]:
             f.write(",".join("" if v is None else str(v) for v in row) + "\r\n")
+
+
+def save_columns(path, heads, *columns):
+    """Plain text with tabs and one line of names, for any program"""
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write("\t".join(heads) + "\r\n")
+        for row in zip(*columns):
+            f.write("\t".join(f"{v:.7g}" for v in row) + "\r\n")
 
 
 # --------------------------------------------------------------------------

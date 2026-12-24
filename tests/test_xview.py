@@ -14,8 +14,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from xv_core import (CU_KA1, Options, angle_of, critical_angle, d_of, electron_density, mass_density, own_lines,      # noqa: E402
-                     process, reference_lines)
+                     process, reference_lines, Smoothing, area_between)
 import xv_model as xm      # noqa: E402
+import xv_phi      # noqa: E402
+import xv_report      # noqa: E402
+import xv_rocking      # noqa: E402
+import xv_synthetic      # noqa: E402
 from xv_read import DataError, load_file      # noqa: E402
 
 X = 30 + np.arange(501) * 0.02
@@ -23,7 +27,9 @@ Y = np.round(20 + 5000 * np.exp(-4 * np.log(2) * ((X - 36) / 0.3) ** 2))
 
 
 def demo(name):
-    return load_file(ROOT / "demo" / f"demo_synthetic_{name}.txt")[0]
+    """A made-up curve, read back from a text file"""
+    with tempfile.TemporaryDirectory() as d:
+        return next(load_file(p)[0] for p in xv_synthetic.write(d) if p.stem == name)
 
 
 class Reading(unittest.TestCase):
@@ -93,28 +99,83 @@ class Reading(unittest.TestCase):
                 load_file(p)
 
     def test_types(self):
-        self.assertEqual([demo(n).kind for n in ("XRD_A", "XRR_20nm", "RC_A")], ["XRD", "XRR", "RC"])
+        self.assertEqual([demo(n).kind for n in ("XRD_A", "XRR_A", "RC_A", "Layer_B_phi")], ["XRD", "XRR", "RC", "PHI"])
 
 
 class Analysis(unittest.TestCase):
     def test_xrd(self):
-        r = process(demo("XRD_A"), opt=Options(refs=tuple(reference_lines(["AlN", "Al₂O₃ (sapphire)"]))))
-        self.assertTrue(any(p.ref.startswith("AlN 002") for p in r.peaks))
-        r = process(demo("XRD_B"), opt=Options(align=41.68))
-        self.assertTrue(any(abs(p.x - 41.68) < 2e-3 for p in r.peaks))
+        r = process(demo("XRD_A"), opt=Options(refs=tuple(reference_lines(["ZnO", "MgO"]))))
+        self.assertTrue(any(p.ref.startswith("ZnO 002") for p in r.peaks))
+        r = process(demo("XRD_B"), opt=Options(align=42.92))
+        self.assertTrue(any(abs(p.x - 42.92) < 2e-3 for p in r.peaks))
+
+    def test_reference_lines_need_a_peak(self):
+        refs = tuple(reference_lines(["ZnO", "MgO", "Si (111)", "TiN"]))
+        self.assertCountEqual([t for t, _ in process(demo("XRD_A"), opt=Options(refs=refs)).lines], ["ZnO 002", "MgO 200"])
+        self.assertEqual([t for t, _ in process(demo("XRD_C"), opt=Options(refs=refs)).lines], ["MgO 200"])         # 0.6° away from ZnO
+        self.assertIn("ZnO 002", [t for t, _ in process(demo("XRD_C"), opt=Options(refs=refs, ref_near=0.8)).lines])
+
+    def test_weak_film_peak(self):
+        rng, s = np.random.default_rng(3), demo("XRD_A")
+        x = s.x
+        s.y = rng.poisson(1 + 2.5e5 / (1 + ((x - 41.68) / 0.015) ** 2) + 12 * np.exp(-4 * np.log(2) * ((x - 36.1) / 0.4) ** 2)).astype(float)
+        self.assertEqual([round(p.x, 0) for p in process(s).peaks], [36, 42])
+        s.y = rng.poisson(np.full(len(x), 5.0)).astype(float)
+        self.assertEqual(process(s).peaks, [])
+
+    def test_smoothing(self):
+        s = demo("XRD_B")
+        plain = process(s)
+        for method in ("mean", "sg", "gauss"):
+            r = process(s, opt=Options(smooth={"XRD": Smoothing(method, 15)}))
+            np.testing.assert_array_equal(r.y, plain.y)                       # the measured points stay
+            self.assertEqual([p.x for p in r.peaks], [p.x for p in plain.peaks])
+            quiet = s.x < 33
+            self.assertLess(np.diff(r.smooth[quiet]).std(), 0.5 * np.diff(r.y[quiet]).std())
+            r = process(s, opt=Options(smooth={"XRD": Smoothing(method, 15, True)}))
+            self.assertEqual(len(r.peaks), len(plain.peaks))                  # no peaks made of noise
+            self.assertTrue(any("smoothed" in n for n in r.notes))
+
+    def test_area(self):
+        x = np.linspace(0, 10, 1001)
+        area, top, center, height = area_between(x, 3 + x + 100 * np.exp(-4 * np.log(2) * (x - 5) ** 2), 1, 9)
+        self.assertAlmostEqual(area, 100 * np.sqrt(np.pi / np.log(2)) / 2, delta=0.05)
+        self.assertAlmostEqual(center, 5, 2)
+        self.assertIsNone(area_between(x, x, 4, 4.01))
+
+    def test_phi(self):
+        a, t, s = (process(demo(n)) for n in ("Layer_A_phi", "Layer_B_phi", "Substrate_phi"))
+        self.assertEqual([len(r.peaks) for r in (a, t, s)], [4, 4, 4])
+        self.assertAlmostEqual(np.median([p.fwhm for p in a.peaks]), 2.6, delta=0.2)
+        self.assertAlmostEqual(xv_phi.rotation(a, s)[0], 45, delta=0.1)
+        self.assertAlmostEqual(xv_phi.rotation(t, s)[0], 0, delta=0.1)
+        scan = demo("Layer_B_phi")
+        scan.y = np.r_[np.roll(scan.y[:-1], -460), 0]                          # first peak at 0°
+        scan.y[-1] = scan.y[0]
+        self.assertEqual(len(process(scan).peaks), 4)
 
     def test_xrr(self):
-        for name, t in (("XRR_20nm", 20), ("XRR_35nm", 35)):
+        for name, t in (("XRR_A", 24), ("XRR_B", 38)):
             self.assertAlmostEqual(process(demo(name)).thickness[0] / t, 1, delta=0.01)
+            self.assertEqual(len(process(demo(name)).thickness), 1)          # not twice the thickness as well
         found = process(demo("XRR_stack")).thickness
-        for t in (45, 57, 12):
+        for t in (33, 47, 14):
             self.assertLess(min(abs(v - t) for v in found), 0.6)
 
     def test_rocking(self):
-        for name, w in (("RC_A", 1.2), ("RC_B", 1.9), ("RC_C", 2.6)):
+        for name, w in (("RC_A", 0.85), ("RC_B", 1.45), ("RC_C", 2.2)):
             r = process(demo(name))
             self.assertAlmostEqual(r.params["fwhm"] / w, 1, delta=0.02)
             self.assertGreater(r.params["r2"], 0.99)
+
+    def test_rocking_functions(self):
+        s = demo("RC_A")
+        for shape in xv_rocking.FUNCTIONS:
+            self.assertAlmostEqual(process(s, opt=Options(rc_shape=shape)).params["fwhm"] / 0.85, 1, delta=0.15)
+        fixed = xv_rocking.Setup("pv", 1, False, {"FWHM": (False, 1.0, None, None)})
+        self.assertEqual(process(s, setup=fixed).params["fwhm"], 1.0)
+        f = process(s).params["fit"]
+        self.assertIn(xv_rocking.compare(f.x, f.y, [q[:3] for q in f.parts()], False)[0].shape, ("pv", "split"))
 
     def test_two_peaks(self):
         rng, s = np.random.default_rng(1), demo("RC_A")
@@ -142,18 +203,23 @@ class Analysis(unittest.TestCase):
 
     def test_layer_model(self):
         s = demo("XRR_stack")
-        model = xm.new_model(["Al0.7Sc0.3N", "TiN", "Sapphire (0006)"], [38, 15])
+        model = xm.new_model(["MgO", "ZnO", "Si (100)"], [31, 16])
         xm.start_values(model, s.x, s.y, CU_KA1)
         for _ in xm.fit(xm.Problem(model, s.x, s.y, CU_KA1), runs=2):
             pass
-        film, tin = model.layers[:2]
-        self.assertAlmostEqual(film.thickness.value, 45, delta=0.2)
-        self.assertAlmostEqual(tin.thickness.value, 12, delta=0.2)
-        self.assertAlmostEqual(film.density.value, 3.4, delta=0.07)
-        self.assertAlmostEqual(tin.density.value, 5.3, delta=0.1)
+        film, lower = model.layers[:2]
+        self.assertAlmostEqual(film.thickness.value, 33, delta=0.2)
+        self.assertAlmostEqual(lower.thickness.value, 14, delta=0.2)
+        self.assertAlmostEqual(film.density.value, 3.5, delta=0.07)
+        self.assertAlmostEqual(lower.density.value, 5.5, delta=0.1)
         self.assertAlmostEqual(film.roughness.value, 0.5, delta=0.05)
         self.assertLess(model.chi, 1.2)
         self.assertEqual(xm.to_json(xm.from_json(xm.to_json(model))), xm.to_json(model))
+        r = process(s)
+        r.model, r.fits = model, [(s.x, xm.Problem(model, s.x, s.y, CU_KA1).curve(s.x))]
+        with tempfile.TemporaryDirectory() as d:
+            names = {Path(f).name for f in xv_report.save_report(Path(d) / "report", "Stack", s, r, CU_KA1, "XView", {})}
+            self.assertTrue({"XRR_report.pdf", "XRR_report.html", "Layers.csv", "Measured.txt", "Calculated.txt", "Model.json"} <= names, names)
         with self.assertRaises(ValueError):
             xm.from_json("{}")
 
@@ -165,6 +231,16 @@ class Analysis(unittest.TestCase):
 
 
 class Program(unittest.TestCase):
+    def test_new_version(self):
+        import app
+        page = f"{app.SOURCE}/releases/download/v99.0/XView_99.0_Setup.exe"
+        files = [{"name": "XView_99.0_Setup.exe", "state": "uploaded", "browser_download_url": page}]
+        self.assertEqual(app.newer_version([{"tag_name": "v99.0", "assets": files}])[0], "v99.0")
+        self.assertIsNone(app.newer_version([{"tag_name": "v99.0", "assets": []}]))                  # still being built
+        self.assertIsNone(app.newer_version([{"tag_name": "v" + app.VERSION, "assets": files}]))
+        files[0]["browser_download_url"] = "https://example.com/XView_99.0_Setup.exe"
+        self.assertIsNone(app.newer_version([{"tag_name": "v99.0", "assets": files}]))               # only from the XView page
+
     def test_everything(self):
         import subprocess
         p = subprocess.run([sys.executable, str(ROOT / "app.py"), "--selftest"], capture_output=True, text=True, cwd=tempfile.gettempdir())

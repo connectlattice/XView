@@ -1,65 +1,110 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Shahbaz Afzal and the XView contributors
-"""XView (XRD, XRR, rocking curves): desktop interface. Start with:  python app.py"""
+"""XView (XRD, XRR, rocking curves, phi scans): desktop interface. Start with:  python app.py"""
 from __future__ import annotations
 
 import html
 import json
 import math
 import re
+import shutil
 import sys
+import tempfile
 import time
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPalette,
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPalette,
                            QPixmap)
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxyFactory, QNetworkReply, QNetworkRequest, QSslSocket
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox, QProgressDialog, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
-    QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
+    QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QSplashScreen, QToolButton, QVBoxLayout, QWidget)
 
-import matplotlib
+APP = "XView"
+VERSION = "1.2"
+HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))    # also right inside the .exe
+STRIP = "#1B7F45"                      # green of the title strip
+LOGO = HERE / "assets" / "xview_logo.png"
+
+
+def start_screen():
+    """Logo and version, shown while the rest of the program loads"""
+    k = 2
+    pic = QPixmap(440 * k, 250 * k)
+    pic.fill(QColor("#FFFFFF"))
+    q = QPainter(pic)
+    q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+    q.fillRect(0, 0, 440 * k, 6 * k, QColor(STRIP))
+    q.drawPixmap(34 * k, 62 * k, 120 * k, 120 * k, QPixmap(str(LOGO)))
+
+    def text(y, size, words, color, bold=False):
+        f = QFont()
+        f.setPixelSize(size * k)
+        f.setBold(bold)
+        q.setFont(f)
+        q.setPen(QColor(color))
+        q.drawText(178 * k, y * k, words)
+    text(106, 40, APP, "#1E2329", True)
+    text(134, 16, f"Version {VERSION}", "#5B6470")
+    text(162, 13, "XRD, XRR, rocking curves and phi scans", "#5B6470")
+    text(224, 11, "Starting…", "#7A828D")
+    q.setPen(QColor("#B9C0C9"))
+    q.drawRect(0, 0, 440 * k - 1, 250 * k - 1)
+    q.end()
+    pic.setDevicePixelRatio(k)
+    screen = QSplashScreen(pic)
+    screen.show()
+    return screen
+
+
+SPLASH = None
+if __name__ == "__main__" and "--selftest" not in sys.argv:
+    _app = QApplication(sys.argv)
+    SPLASH = start_screen()
+    _app.processEvents()
+
+import matplotlib                                                          # noqa: E402  (this takes a moment, so the start screen comes first)
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
+import matplotlib.image
 
 import numpy as np
 
 import xv_colors as fc
 import xv_export as fx
 import xv_model as xm
+import xv_phi as xp
 import xv_plots as pp
-from xv_core import (CU_KA1, MATERIALS, SHAPES, Options, angle_of, critical_angle, d_of, electron_density, mass_density, own_lines, parse_hkl, process,
+import xv_report as xr
+import xv_rocking as rc
+from xv_core import (CU_KA1, MATERIALS, OLD_NAMES, SHAPES, Options, Smoothing, angle_of, area_between, critical_angle, d_of, electron_density, mass_density, own_lines, parse_hkl, process,
                      q_of, reference_lines, save_table, spacing, table_columns, table_rows)
 from xv_read import KINDS, SUPPORTED, WAVELENGTHS, DataError, load_file
 
-APP = "XView"
-VERSION = "1.1"
 COPYRIGHT = "Copyright (C) 2026 Shahbaz Afzal and the XView contributors"
 WEBSITE = "https://connectlattice.net"
 EMAIL = "shahbazafzal2216@gmail.com"
 SOURCE = "https://github.com/connectlattice/XView"
+MANUAL = "XView_Manual.pdf"
 RELEASES = "https://api.github.com/repos/connectlattice/XView/releases?per_page=20"
-HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))    # also right inside the .exe
-STRIP = "#1B7F45"                      # green of the title strip
-TABS = (("scan", "Scan"), ("XRD", "XRD"), ("XRR", "XRR"), ("RC", "Rocking curve"), ("all", "All"))
-NOUNS = {"XRD": "XRD scan", "XRR": "XRR curve", "RC": "rocking curve"}
-VIEW_KEYS = ("scale", "x", "norm", "offset", "fit", "labels")
-FIRST_VIEWS = {"XRD": pp.View(offset=1.2), "XRR": pp.View(offset=1.2), "RC": pp.View(scale="lin")}
-SCALES = {"XRD": (("Log scale", "log"), ("Linear scale", "lin")),
-          "XRR": (("Log scale", "log"), ("Linear scale", "lin"), ("I × q⁴, log scale", "q4")),
-          "RC": (("Linear scale", "lin"), ("Log scale", "log"))}
+TABS = (("scan", "Scan"), ("XRD", "XRD"), ("XRR", "XRR"), ("RC", "Rocking curve"), ("PHI", "Phi scan"), ("all", "All"))
+NOUNS = {"XRD": "XRD scan", "XRR": "XRR curve", "RC": "rocking curve", "PHI": "phi scan"}
+VIEW_KEYS = ("scale", "x", "norm", "offset", "fit", "labels", "tags")
+FIRST_VIEWS = {"XRD": pp.View(offset=1.2), "XRR": pp.View(offset=1.2), "RC": pp.View(scale="lin"), "PHI": pp.View(scale="lin")}
+_THREE = (("Linear scale", "lin"), ("Log scale", "log"), ("Square root scale", "sqrt"))
+SCALES = {"XRD": _THREE, "XRR": (*_THREE, ("I × q⁴, log scale", "q4")), "RC": _THREE, "PHI": _THREE}
 X_AXES = {"XRD": (("against 2θ", "angle"), ("against q", "q")), "XRR": (("against 2θ", "angle"), ("against q", "q")),
-          "RC": (("against the angle", "angle"), ("centered at 0°", "center"))}
+          "RC": (("against the angle", "angle"), ("centered at 0°", "center")), "PHI": (("against φ", "angle"),)}
 # parts of notes that deserve a look at the note
 WARN = ("not reliable", "points across", "do not agree", "additional peak", "No clear", "No peak", "Too few", "too short", "negative",
-        "saturated", "uncertain", "approximate", "not moved", "not known", "does not show", "should have", "No second peak")
+        "saturated", "uncertain", "approximate", "not moved", "not known", "does not show", "should have", "No second peak", "not evenly", "No good fit", "smoothed data", "give no FWHM")
 AMBER, REDTXT, GREEN = QColor("#8A5A00"), QColor("#B3261E"), QColor("#1E6B3C")
 
 
@@ -100,6 +145,22 @@ def newest_release(releases):
     tags = [r["tag_name"] for r in releases if not r.get("draft") and version_key(r["tag_name"])
             and any(a["name"].lower().endswith(".exe") for a in r.get("assets", []))]
     return max(tags, key=version_key, default=None)
+
+
+def newer_version(releases):
+    """(tag, address of the download) if a newer version is ready, otherwise None"""
+    tag = newest_release(releases)
+    if not tag or version_key(tag) <= version_key(VERSION):
+        return None
+    files = {a["name"]: a["browser_download_url"] for r in releases if r["tag_name"] == tag for a in r.get("assets") or () if a.get("state") == "uploaded"}
+    safe = {n: u for n, u in files.items() if u.startswith(f"{SOURCE}/releases/download/")}
+    setup = next((u for n, u in safe.items() if n.endswith("_Setup.exe")), None)
+    if setup is None:                                     # GitHub needs some minutes to build the program after a release
+        return None
+    if not getattr(sys, "frozen", False):                 # started from the source
+        return tag, f"{SOURCE}/releases/tag/{tag}"
+    installed = (Path(sys.executable).parent / "unins000.exe").exists()
+    return tag, setup if installed else next((u for n, u in safe.items() if n.endswith("_Portable.exe")), setup)
 
 
 def show_number(v):
@@ -351,20 +412,23 @@ class PaletteDialog(QDialog):
         self.accept()
 
 
+SAME_Y = ("lin", "log", "sqrt", "q4")
+
+
 class AxesDialog(QDialog):
-    """Range, increment and minor ticks of the axes in the visible plot. Changes show at once."""
-    NAMES = {f"{k}_{a}": name for k in ("xrd", "xrr", "rc") for a, name in (
+    """Text, range, increment and ticks of the axes in the visible plot. Changes show at once."""
+    NAMES = {f"{k}_{a}": name for k in ("xrd", "xrr", "rc", "phi") for a, name in (
         ("a", "Angle"), ("q", "q"), ("d", "Distance from the center"), ("log", "Intensity, log scale"),
-        ("lin", "Intensity, linear scale"), ("q4", "Intensity × q⁴"))} | {
-        "fft_x": "Thickness", "fft_y": "Strength", "depth_x": "Depth", "depth_y": "Density"}
+        ("lin", "Intensity, linear scale"), ("sqrt", "Intensity, square root"), ("q4", "Intensity × q⁴"))} | {
+        "phi_y": "Intensity", "fft_x": "Thickness", "fft_y": "Strength", "depth_x": "Depth", "depth_y": "Density"}
 
     def __init__(self, win):
         super().__init__(win)
-        self.win, self.shown, self.rows = win, None, {}
+        self.win, self.shown, self.rows, self.titles, self.ticks = win, None, {}, {}, {}
         self.setWindowTitle("Axes")
         v = QVBoxLayout(self)
-        info = QLabel("Empty fields are automatic; the gray number is the current value. "
-                      "The settings apply to all measurements and to exported figures.", wordWrap=True)
+        info = QLabel("Empty fields are automatic; the gray text is the current value. The settings apply to all measurements and to exported "
+                      "figures. In a title, write H_{2}O for a subscript and cm^{-1} for a superscript.", wordWrap=True)
         v.addWidget(info)
         self.box = QWidget()
         self.grid = QGridLayout(self.box)
@@ -388,7 +452,7 @@ class AxesDialog(QDialog):
         h.addWidget(b)
         v.addLayout(h)
         v.addStretch(1)
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(900)
 
     def found(self):
         """{axis name: (unit, is log, low, high, step)} of the visible plot."""
@@ -398,9 +462,14 @@ class AxesDialog(QDialog):
                 lim = ax.get_xlim() if which == "x" else ax.get_ylim()
                 ticks = ax.get_xticks() if which == "x" else ax.get_yticks()
                 log = (ax.get_xscale() if which == "x" else ax.get_yscale()) == "log"
-                step = ticks[1] - ticks[0] if len(ticks) > 1 else 0
-                out.setdefault(name, (unit, log, *lim, step))
+                step = ticks[1] - ticks[0] if len(ticks) > 1 and (which == "x" or ax.get_yscale() in ("linear", "log")) else 0
+                out.setdefault(name, (unit, log, *lim, step, getattr(ax, "xv_titles", {}).get(which, "")))
         return out
+
+    @staticmethod
+    def simple(title):
+        """Text of the plot without the signs for math"""
+        return re.sub(r"\$([_^])\{([^}]*)\}\$", r"\1{\2}", re.sub(r"\$([_^])(\w)\$", r"\1{\2}", title))
 
     def sync(self):
         """Called after every redraw."""
@@ -408,9 +477,15 @@ class AxesDialog(QDialog):
         if (key := [(n, v[0]) for n, v in now.items()]) != self.shown:
             self.build(now)
             self.shown = key
-        for n, (_, log, lo, hi, step) in now.items():
+        for n, (_, log, lo, hi, step, title) in now.items():
+            if title or n != "phi_a":
+                self.titles[n].setPlaceholderText(self.simple(title))
+            if n == "phi_y":                              # every layer has its own height
+                for w in self.rows[n][:4]:
+                    w.setEnabled(False)
+                continue
             for w, value in zip(self.rows[n][:3], (lo, hi, step)):
-                w.setPlaceholderText("" if w is self.rows[n][2] and log else f"{value:.4g}")
+                w.setPlaceholderText("" if w is self.rows[n][2] and log else f"{value:.4g}" if value or w is not self.rows[n][2] else "")
             self.rows[n][2].setEnabled(not log)
             self.rows[n][3].setEnabled(not log)
 
@@ -419,9 +494,9 @@ class AxesDialog(QDialog):
             w = self.grid.takeAt(0).widget()
             w.hide()
             w.deleteLater()
-        self.rows = {}
-        for c, t in enumerate(("Axis", "From", "To", "Increment", "Minor ticks")):
-            self.grid.addWidget(QLabel(f"<b>{t}</b>"), 0, c)
+        self.rows, self.titles, self.ticks = {}, {}, {}
+        for c, t in enumerate(("Axis", "From", "To", "Increment", "Minor ticks\nbetween", "Title", "Major ticks", "Minor ticks")):
+            self.grid.addWidget(QLabel("<b>" + t.replace("\n", "<br>") + "</b>"), 0, c)
         order = [n for n in self.NAMES if n in now]
         for r, n in enumerate(order, 1):
             unit, log = now[n][:2]
@@ -434,14 +509,29 @@ class AxesDialog(QDialog):
                 w.editingFinished.connect(self.apply)
                 self.grid.addWidget(w, r, c)
                 edits.append(w)
-            minor = QSpinBox(minimum=0, maximum=9)
-            minor.setValue(a.minor)
+            minor = QSpinBox(minimum=-1, maximum=9)
+            minor.setSpecialValueText("Auto")
+            minor.setValue(-1 if a.minor is None else a.minor)
             minor.valueChanged.connect(self.apply)
             self.grid.addWidget(minor, r, 4)
             self.rows[n] = (*edits, minor, log)
+            w = self.titles[n] = QLineEdit(a.title)
+            w.setMinimumWidth(190)
+            w.editingFinished.connect(self.apply)
+            self.grid.addWidget(w, r, 5)
+            pair = []
+            for c, v in ((6, a.major_dir), (7, a.minor_dir)):
+                w = QComboBox()
+                for text, key in (("Auto", ""), ("In", "in"), ("Out", "out"), ("None", "none")):
+                    w.addItem(text, key)
+                w.setCurrentIndex(max(0, w.findData(v)))
+                w.currentIndexChanged.connect(self.apply)
+                self.grid.addWidget(w, r, c)
+                pair.append(w)
+            self.ticks[n] = pair
 
     def apply(self, *_):
-        new, problems = {}, []
+        new, problems, others = {}, [], {}
         for n, (lo, hi, step, minor, log) in self.rows.items():
             name, vals = self.NAMES[n], []
             for w, what in ((lo, "From"), (hi, "To"), (step, "Increment")):
@@ -464,23 +554,38 @@ class AxesDialog(QDialog):
             elif s and not log and None not in (low, high) and (high - low) / s > 100:
                 problems.append(f"{name}: this increment would give more than 100 ticks, so it is not used.")
                 s = None
-            x = pp.Axis(a, b, s, minor.value())
+            x = pp.Axis(a, b, s, None if minor.value() < 0 else minor.value(), self.titles[n].text().strip(), *(w.currentData() for w in self.ticks[n]))
             if x != pp.Axis():
                 new[n] = x
+            kind, _, tail = n.partition("_")
+            if tail in SAME_Y:                            # text and ticks stay when the scale changes
+                for t in SAME_Y:
+                    if t != tail and f"{kind}_{t}" in self.NAMES and (t != "q4" or not x.title) and tail != "q4":
+                        others[f"{kind}_{t}"] = x.look()
         self.error.setText("\n".join(problems))
         rest = {n: a for n, a in self.win.axis.items() if n not in self.rows}
+        for n, x in others.items():
+            old = rest.pop(n, pp.Axis())
+            x = replace(x, lo=old.lo, hi=old.hi, step=old.step)
+            if x != pp.Axis():
+                rest[n] = x
         if {**rest, **new} != self.win.axis:
             self.win.axis = {**rest, **new}
+            self.win.save_axes()
             self.win.refresh_plot()
 
     def from_view(self):
-        for n, (_, _, lo, hi, _) in self.found().items():
+        for n, (_, _, lo, hi, *_) in self.found().items():
+            if n == "phi_y":
+                continue
             for w, v in zip(self.rows[n][:2], (lo, hi)):
                 w.setText(f"{v:.4g}")
         self.apply()
 
     def reset(self):
-        self.win.axis = {n: a for n, a in self.win.axis.items() if n not in self.rows}
+        gone = {f"{n.partition('_')[0]}_{t}" for n in self.rows if n.partition("_")[2] in SAME_Y for t in SAME_Y} | set(self.rows)
+        self.win.axis = {n: a for n, a in self.win.axis.items() if n not in gone}
+        self.win.save_axes()
         self.shown = None
         self.error.clear()
         self.win.refresh_plot()
@@ -577,9 +682,11 @@ class Toolbar(NavigationToolbar2QT):
 
 
 class Plot(QWidget):
+    logo = None
+
     def __init__(self):
         super().__init__()
-        self.fig = Figure(layout="constrained", facecolor="white", dpi=100)
+        self.fig = Figure(facecolor="white", dpi=100)
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.bar = Toolbar(self.canvas, self, coordinates=False)
         self.bar.setMinimumWidth(190)
@@ -597,11 +704,20 @@ class Plot(QWidget):
         self.scroll.setWidget(self.canvas)
         lay.addWidget(self.scroll, 1)
 
-    def redraw(self, draw, message="", min_height=0):
+    def redraw(self, draw, message="", min_height=0, logo=False):
         self.fig.clear()
+        self.fig.set_layout_engine("constrained" if draw else "none")          # nothing to arrange without axes
         self.canvas.setMinimumHeight(min_height)
+        if logo and LOGO.exists():
+            if Plot.logo is None:
+                Plot.logo = matplotlib.image.imread(LOGO)
+            w, h = self.fig.get_size_inches()
+            side = min(1.7, 0.3 * h, 0.4 * w)
+            ax = self.fig.add_axes([0.5 - side / 2 / w, 0.56, side / w, side / h])
+            ax.imshow(Plot.logo, interpolation="lanczos")
+            ax.set_axis_off()
         if message:
-            self.fig.text(0.5, 0.5, message, ha="center", va="center", fontsize=12, color="#5B6470", wrap=True)
+            self.fig.text(0.5, 0.42 if logo else 0.5, message, ha="center", va="center", fontsize=12, color="#5B6470", wrap=True)
         else:
             draw(self.fig)
         self.bar.update()          # forget the zoom history of the previous plot
@@ -626,11 +742,6 @@ class ResultsTable(QTableWidget):
         QApplication.clipboard().setText("\n".join(lines).replace("−", "-"))
 
 
-def demo_files():
-    order = ("XRD", "XRR", "RC")
-    return [f for kind in order for f in sorted((HERE / "demo").glob(f"demo_synthetic_{kind}_*"))]
-
-
 class Entry:
     """One row in the file list."""
     def __init__(self, scan):
@@ -642,9 +753,12 @@ class Entry:
         self.lam_set = None    # wavelength chosen by hand, Å
         self.add, self.hide = [], []       # peaks added and removed by hand, 2θ
         self.model = None      # XRR layer model
+        self.kept = []         # XRR models kept for comparison: [(name, model), ...]
+        self.setup = None      # rocking curves: values fixed or limited by hand
         self.use = True
         self.result = None
         self.error = "Not calculated yet"
+        self.done = None       # what the result was calculated with
 
     @property
     def kind(self):
@@ -659,10 +773,17 @@ class Entry:
         return self.legend_text or self.label
 
     def run(self, options):
+        # only the options that matter for this type, so that the other results stay as they are
+        o = replace(options, smooth=options.smooth.get(self.kind), **({} if self.kind == "RC" else dict(rc_shape="", rc_peaks=0, rc_slope=False)),
+                    **({} if self.kind == "XRR" else dict(r_min=0, r_max=0)), **({} if self.kind == "XRD" else dict(refs=(), ref_near=0, align=0, instrument=0)))
+        now = repr((self.kind, self.lam, bool(self.lam_set), self.add, self.hide, self.setup, o)), self.model, deepcopy(self.model)
+        if self.done and now[0] == self.done[0] and now[1] is self.done[1] and repr(now[2]) == repr(self.done[2]):
+            return
+        self.done = now
         self.result, self.error = None, ""
         try:
-            self.result = process(self.scan, self.kind, self.lam, options, self.add, self.hide)
-            if not (self.lam_set or self.scan.lam) and self.kind != "RC":
+            self.result = process(self.scan, self.kind, self.lam, options, self.add, self.hide, self.setup)
+            if not (self.lam_set or self.scan.lam) and self.kind not in ("RC", "PHI"):
                 self.result.notes.append("The file does not give the wavelength. Cu Kα1 (1.540593 Å) is used.")
             if self.kind == "XRR" and self.model:
                 self.add_model()
@@ -670,7 +791,6 @@ class Entry:
             self.error = str(e)
         except Exception as e:  # keep the other files working
             self.error = f"Could not process this file ({type(e).__name__}: {e})"
-
 
     def add_model(self):
         """The curve of the layer model, in the unit of the result"""
@@ -696,7 +816,7 @@ class ModelDialog(QDialog):
         self.win, self.entry, self.model = win, None, None
         self.steps, self.queue, self.before, self.filling = None, [], None, False
         room = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1380, room.width() - 40), min(800, room.height() - 60))
+        self.resize(min(1400, room.width() - 40), min(960, room.height() - 60))
         left = QWidget()
         v = QVBoxLayout(left)
         v.setContentsMargins(0, 0, 4, 0)
@@ -719,6 +839,7 @@ class ModelDialog(QDialog):
             self.table.setColumnWidth(c, w)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self.edited)
+        self.table.setMinimumHeight(150)
         g.addWidget(self.table, 1)
         g.addWidget(QLabel("Ticked values are fitted between their limits. The roughness is that of the upper surface of the layer.", wordWrap=True))
         h = QHBoxLayout()
@@ -741,7 +862,7 @@ class ModelDialog(QDialog):
         self.more.setColumnWidth(1, 120)
         self.more.horizontalHeader().setStretchLastSection(True)
         self.more.itemChanged.connect(self.edited)
-        self.more.setMinimumHeight(216)
+        self.more.setMinimumHeight(226)
         g.addWidget(self.more)
         h = QHBoxLayout()
         self.r_min, self.r_max = (QDoubleSpinBox(decimals=3, minimum=0, maximum=30, singleStep=0.05, suffix=" °") for _ in range(2))
@@ -781,6 +902,35 @@ class ModelDialog(QDialog):
         self.note.setObjectName("note")
         v.addWidget(self.note)
         h = QHBoxLayout()
+        self.b_keep = QPushButton("Keep for comparison")
+        self.b_keep.setToolTip("Keep the present values, then try others. The kept models stay in the plot as dashed curves.")
+        self.b_keep.clicked.connect(self.keep_model)
+        self.b_use = QPushButton("Use selected")
+        self.b_use.setToolTip("Take the values of the selected kept model")
+        self.b_use.clicked.connect(self.use_kept)
+        self.b_drop = QPushButton("Forget selected")
+        self.b_drop.clicked.connect(self.drop_kept)
+        for b in (self.b_keep, self.b_use, self.b_drop):
+            h.addWidget(b)
+        h.addStretch(1)
+        v.addLayout(h)
+        self.kept = QTableWidget(0, 3)
+        self.kept.setHorizontalHeaderLabels(["Kept model", "Deviation", "Layers: thickness, density, roughness"])
+        self.kept.verticalHeader().hide()
+        self.kept.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.kept.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.kept.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.kept.horizontalHeader().setStretchLastSection(True)
+        self.kept.setColumnWidth(0, 100)
+        self.kept.setColumnWidth(1, 80)
+        self.kept.setFixedHeight(118)
+        self.kept.itemChanged.connect(lambda *_: None if self.filling else self.show_plot())
+        v.addWidget(self.kept)
+        h = QHBoxLayout()
+        self.b_report = QPushButton("Report…")
+        self.b_report.setToolTip("Save a report with the layers, the fit, the residual and all curves as files")
+        self.b_report.clicked.connect(self.report)
+        h.addWidget(self.b_report)
         for text, fn, tip in (("Open model…", self.open_file, "Layers and limits saved before"), ("Save model…", self.save_file, ""),
                               ("Remove model", self.delete, "Take the model off this measurement")):
             b = QPushButton(text)
@@ -794,9 +944,9 @@ class ModelDialog(QDialog):
         v.addLayout(h)
         self.plot = Plot()
         sp = QSplitter()
-        sp.addWidget(left)
+        sp.addWidget(scrolled(left, 560))
         sp.addWidget(self.plot)
-        sp.setSizes([640, 740])
+        sp.setSizes([660, 740])
         sp.setCollapsible(0, False)
         QVBoxLayout(self).addWidget(sp)
         self.timer = QTimer(self, interval=0)
@@ -847,6 +997,70 @@ class ModelDialog(QDialog):
         self.win.model_changed(self.entry)
         self.model = self.first_model(self.entry, self.model)
         self.fill()
+
+    # ---- models kept for comparison ---------------------------------------
+    KEPT_COLORS = ["#0E9F6E", "#8E44AD", "#D98E04", "#0B7285", "#B5179E"]
+
+    def keep_model(self):
+        used = {n for n, _ in self.entry.kept}
+        name = next(n for n in map(chr, range(65, 91)) if n not in used or n == "Z")
+        k = deepcopy(self.model)
+        try:
+            k.chi = k.chi if k.fitted else xm.Problem(k, self.entry.scan.x, self.entry.scan.y, self.entry.lam).deviation()
+        except ValueError:
+            return
+        self.entry.kept.append((name, k))
+        self.show_plot()
+
+    def is_shown(self, name):
+        for i in range(self.kept.rowCount()):
+            if self.kept.item(i, 0).data(Qt.UserRole) == name:
+                return self.kept.item(i, 0).checkState() == Qt.Checked
+        return True
+
+    def show_kept(self):
+        """The table of kept models"""
+        ticks = {n: self.is_shown(n) for n, _ in self.entry.kept}
+        at, old, self.filling = self.kept.currentRow(), self.filling, True
+        self.kept.setRowCount(len(self.entry.kept))
+        for i, (n, k) in enumerate(self.entry.kept):
+            it = QTableWidgetItem(f"Model {n}")
+            it.setData(Qt.UserRole, n)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if ticks[n] else Qt.Unchecked)
+            it.setForeground(QColor(self.KEPT_COLORS[i % len(self.KEPT_COLORS)]))
+            self.kept.setItem(i, 0, it)
+            self.kept.setItem(i, 1, QTableWidgetItem(f"{k.chi:.2f}"))
+            text = " | ".join(f"{v.material}: " + (f"{v.thickness.value:.1f} nm, " if v is not k.layers[-1] else "") + f"{v.density.value:.2f} g/cm³, {v.roughness.value:.2f} nm"
+                              for v in k.layers)
+            it = QTableWidgetItem(text)
+            it.setToolTip(text.replace(" | ", "\n"))
+            self.kept.setItem(i, 2, it)
+        self.kept.setCurrentCell(min(at, len(self.entry.kept) - 1), 0)
+        self.kept.setVisible(bool(self.entry.kept))
+        for b in (self.b_use, self.b_drop):
+            b.setVisible(bool(self.entry.kept))
+        self.filling = old
+
+    def use_kept(self):
+        i = self.kept.currentRow()
+        if 0 <= i < len(self.entry.kept) and not self.steps:
+            self.before = self.model
+            self.model = deepcopy(self.entry.kept[i][1])
+            self.keep()
+            self.fill()
+
+    def drop_kept(self):
+        i = self.kept.currentRow()
+        if 0 <= i < len(self.entry.kept):
+            del self.entry.kept[i]
+            self.show_plot()
+
+    def report(self):
+        self.keep()
+        base = QFileDialog.getExistingDirectory(self, "Where to save the report", str(self.entry.scan.path.parent))
+        if base:
+            self.win.write_report(self.entry, Path(base))
 
     # ---- tables ----------------------------------------------------------
     @staticmethod
@@ -1074,21 +1288,26 @@ class ModelDialog(QDialog):
         m, notes = self.model, list(self.model.notes)
         if m.fitted:
             notes.insert(0, f"Deviation of the fit: {m.chi:.2f} (about 1 or less is good).")
-        elif not self.steps:
-            notes.insert(0, "Check the layers and their limits, then click Fit.")
-        self.note.setText("<br>".join(map(html.escape, notes)))
-        self.note.setVisible(bool(notes))
+        self.b_report.setEnabled(not self.steps)
         self.b_undo.setEnabled(self.before is not None and not self.steps)
         try:
-            y = xm.Problem(m, self.entry.scan.x, self.entry.scan.y, self.entry.lam).curve(self.entry.scan.x)
+            pr = xm.Problem(m, self.entry.scan.x, self.entry.scan.y, self.entry.lam)
+            y = pr.curve(self.entry.scan.x)
         except ValueError as e:
             self.plot.redraw(None, str(e))
             return
+        if not m.fitted and not self.steps:
+            notes.insert(0, f"Deviation of the values above: {pr.deviation():.2f}. Lower is better, about 1 or less is good. "
+                            "Click Refine if the curves are close, otherwise Fit.")
+        self.note.setText("<br>".join(map(html.escape, notes)))
+        self.note.setVisible(bool(notes))
+        self.show_kept()
         r = self.entry.result
         if r is None:
             self.plot.redraw(None, self.entry.error)
             return
-        r = replace(r, y=self.entry.scan.y, unit=self.entry.scan.unit, model=m, fits=[(self.entry.scan.x, y)])
+        r = replace(r, y=self.entry.scan.y, unit=self.entry.scan.unit, model=m, smooth=None, fits=[(self.entry.scan.x, y)])
+        shown = [(n, k, c) for (n, k), c in zip(self.entry.kept, self.KEPT_COLORS * 9) if self.is_shown(n)]
 
         def one(f):
             w, h = f.get_size_inches() * 72
@@ -1102,11 +1321,466 @@ class ModelDialog(QDialog):
                     a.axvspan(p, q, color="#7A828D", alpha=0.13, lw=0, zorder=0)
             a.set_xlim(left, right)
             pp.draw_depth(b, m, st, (w - 70, h * 0.36 - 50))
+            view = self.win.view("XRR")
+            for name, k, color in shown:
+                try:
+                    c = xm.Problem(k, self.entry.scan.x, self.entry.scan.y, self.entry.lam).curve(self.entry.scan.x)
+                except ValueError:
+                    continue
+                a.plot(pp.shown_x(r, view, r.x), pp.shown_y(r, view, r.x, c), color=color, lw=1.1, ls=(0, (5, 2)), zorder=5, label=f"Model {name}")
+                b.plot(*xm.density_profile(k), color=color, lw=1.1, ls=(0, (5, 2)), zorder=5)
+            if shown:
+                a.legend(loc="lower left", bbox_to_anchor=(0.06, 0.02), fontsize=8, frameon=False)
         self.plot.redraw(one)
 
     def closeEvent(self, e):
         self.stop()
         super().closeEvent(e)
+
+
+def scrolled(widget, width):
+    """The widget with a scroll bar when the window is too low for it"""
+    a = QScrollArea(widgetResizable=True, horizontalScrollBarPolicy=Qt.ScrollBarAlwaysOff)
+    a.setFrameShape(QFrame.NoFrame)
+    a.setWidget(widget)
+    a.setMinimumWidth(width)
+    return a
+
+
+class Panel(QDialog):
+    """A small window that stays open beside the main window; changes show at once."""
+    def __init__(self, win, title, width=430):
+        super().__init__(win)
+        self.win, self.busy = win, False
+        self.setWindowTitle(title)
+        self.setMinimumWidth(width)
+        self.body = QVBoxLayout(self)
+
+    def group(self, title, rows):
+        """rows: [(label, widget), ...]; a label of None gives the widget the whole width"""
+        box = QGroupBox(title)
+        g = QGridLayout(box)
+        g.setColumnStretch(1, 1)
+        for i, (name, w) in enumerate(rows):
+            if name is None:
+                g.addWidget(w, i, 0, 1, 2)
+            else:
+                g.addWidget(QLabel(name), i, 0)
+                g.addWidget(w, i, 1)
+        self.body.addWidget(box)
+        return box
+
+    def close_row(self, *buttons):
+        self.body.addStretch(1)
+        h = QHBoxLayout()
+        for text, fn, tip in buttons:
+            b = QPushButton(text, autoDefault=False)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda *_, fn=fn: fn())
+            h.addWidget(b)
+        h.addStretch(1)
+        b = QPushButton("Close", autoDefault=False)
+        b.clicked.connect(self.close)
+        h.addWidget(b)
+        self.body.addLayout(h)
+
+    def sync(self):
+        """Called after every change in the main window"""
+
+    def open(self):
+        self.sync()
+        self.show()
+        self.raise_()
+
+
+class KindPanel(Panel):
+    """Type and wavelength"""
+    def __init__(self, win):
+        super().__init__(win, "Type and wavelength", 470)
+        self.body.addWidget(QLabel("XView finds both in most files. Change them here if they are wrong or missing.\n"
+                                   "You can also right-click a file in the list.", wordWrap=True))
+        self.group("Set for the measurements in the list", (("Type", win.kind_box), ("Wavelength", win.lam_box)))
+        self.close_row(("Apply to all", lambda: win.apply_kind(True), ""), ("Apply to selected", lambda: win.apply_kind(False), ""),
+                       ("Use file values", win.use_file_values, "Go back to the type and wavelength found in each file."))
+
+
+class MachinePanel(Panel):
+    """What depends on the diffractometer, not on the sample"""
+    def __init__(self, win):
+        super().__init__(win, "Diffractometer")
+        self.group("These settings are kept for the next time", (("Instrument width", win.width_), (None, win.ka2), (None, win.cps)))
+        self.close_row()
+
+
+class PeaksPanel(Panel):
+    """Peak search, background, area between two angles"""
+    LEVELS = (("Low (10 × noise): only clear peaks", 10), ("Normal (5 × noise)", 5), ("High (3 × noise): weak peaks too", 3), ("Custom", 0))
+
+    def __init__(self, win):
+        super().__init__(win, "Peaks and baseline", 460)
+        self.level = QComboBox()
+        for text, v in self.LEVELS:
+            self.level.addItem(text, v)
+        self.level.setToolTip("How clearly a peak must stand out from the noise. Higher sensitivity finds weaker peaks,\nbut it can take noise for a peak.")
+        self.level.currentIndexChanged.connect(self.level_chosen)
+        self.group("Peak search (XRD and phi scans)", (("Peak sensitivity", self.level), ("Limit", win.limit), ("Peak shape", win.shape), (None, win.background)))
+        self.lo, self.hi = (QDoubleSpinBox(decimals=3, minimum=-180, maximum=720, singleStep=0.05, suffix=" °") for _ in range(2))
+        for w in (self.lo, self.hi):
+            w.setKeyboardTracking(False)
+            w.valueChanged.connect(self.measure)
+        self.out = QLabel(wordWrap=True, textInteractionFlags=Qt.TextSelectableByMouse)
+        b = QPushButton("Use the zoomed range", autoDefault=False)
+        b.setToolTip("Zoom to the peak in the Scan tab first")
+        b.clicked.connect(self.zoomed)
+        self.group("Area between two angles, above a straight line",
+                   (("From", self.lo), ("To", self.hi), (None, b), (None, self.out)))
+        self.close_row(("Find peaks again", win.reset_peaks, "Undo the peaks you added or removed by double-clicking"))
+        self.sync()
+
+    def level_chosen(self):
+        v = self.level.currentData()
+        self.win.limit.setEnabled(not v)
+        if v and not self.busy:
+            self.win.limit.setValue(v)
+
+    def sync(self):
+        self.busy = True
+        i = next((i for i, (_, v) in enumerate(self.LEVELS) if v == self.win.limit.value()), len(self.LEVELS) - 1)
+        if self.level.currentData():
+            self.level.setCurrentIndex(i)
+        self.win.limit.setEnabled(not self.level.currentData())
+        self.busy = False
+        self.measure()
+
+    def zoomed(self):
+        e, plot = self.win.current(), self.win.plots["scan"]
+        if e is None or not e.result or not plot.fig.axes or TABS[self.win.tabs.currentIndex()][0] != "scan":
+            self.out.setText("Select a measurement and zoom to a peak in the Scan tab first.")
+            return
+        a, b = (float(pp.to_angle(e.result, self.win.views[e.kind], v)) for v in plot.fig.axes[0].get_xlim())
+        self.lo.setValue(a)
+        self.hi.setValue(b)
+
+    def measure(self, *_):
+        e = self.win.current()
+        r = e.result if e is not None else None
+        if r is None or self.lo.value() >= self.hi.value():
+            self.out.setText("Give two angles on both sides of a peak.")
+            return
+        got = area_between(r.x, r.y, self.lo.value(), self.hi.value())
+        if got is None:
+            self.out.setText(f"{html.escape(e.label)} has too few points between these angles.")
+            return
+        area, top, center, height = got
+        self.out.setText(f"<b>{html.escape(e.label)}</b><br>Area: {area:.5g} {r.unit}·°<br>Highest point at {top:.4f}°, {height:.5g} above the line<br>"
+                         f"Center of gravity: {center:.4f}°")
+
+
+class SmoothPanel(Panel):
+    """Smoothing of one type of data"""
+    METHODS = (("Off", ""), ("Moving average", "mean"), ("Savitzky–Golay (keeps the height of peaks best)", "sg"), ("Gauss", "gauss"))
+
+    def __init__(self, win):
+        super().__init__(win, "Smoothing", 470)
+        self.kind = None
+        self.what = QLabel(wordWrap=True)
+        self.body.addWidget(self.what)
+        self.method, self.points = QComboBox(), QSpinBox(minimum=3, maximum=501, singleStep=2, suffix=" points")
+        for text, key in self.METHODS:
+            self.method.addItem(text, key)
+        self.points.setKeyboardTracking(False)
+        self.points.setToolTip("Width of the window. More points: smoother, but details narrower than the window are lost.")
+        self.use = QCheckBox("Calculate with the smoothed data too")
+        self.use.setToolTip("Off (recommended): the smoothed curve is only drawn, and the fits use the measured points.\n"
+                            "On: peaks can become lower and wider, so FWHM and crystallite size change.")
+        self.group("Curve", (("Method", self.method), ("Strength", self.points), (None, self.use)))
+        self.warn = QLabel(wordWrap=True)
+        self.warn.setObjectName("note")
+        self.body.addWidget(self.warn)
+        self.method.currentIndexChanged.connect(self.changed)
+        self.points.valueChanged.connect(self.changed)
+        self.use.toggled.connect(self.changed)
+        self.close_row()
+
+    def sync(self):
+        self.kind = self.win.table_kind()
+        now = self.win.smooth.get(self.kind) or Smoothing()
+        self.busy = True
+        self.what.setText(f"For all measurements of the type <b>{KINDS[self.kind]}</b>. The measured points stay visible in pale gray in the Scan tab. "
+                          "They are never changed.")
+        self.method.setCurrentIndex(self.method.findData(now.method))
+        self.points.setValue(now.points)
+        self.use.setChecked(now.fit)
+        self.points.setEnabled(bool(now.method))
+        self.use.setEnabled(bool(now.method))
+        self.busy = False
+        text = "Widths and crystallite sizes from smoothed data can be wrong. Say in a publication that the data were smoothed." if now.fit and now.method else ""
+        if self.kind == "XRR" and now.method:
+            text = "Smoothing can wipe out narrow fringes of thick films. The layer model always uses the measured points."
+        self.warn.setText(text)
+        self.warn.setVisible(bool(text))
+
+    def changed(self, *_):
+        if self.busy:
+            return
+        self.win.smooth[self.kind] = Smoothing(self.method.currentData(), self.points.value(), self.use.isChecked())
+        self.win.recalculate()
+
+
+class RockingPanel(Panel):
+    """Fit of a rocking curve: function, fixed values, limits, residual, comparison of functions"""
+    def __init__(self, win):
+        super().__init__(win, "Rocking curve fit")
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint)
+        room = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1240, room.width() - 40), min(860, room.height() - 60))
+        self.entry = None
+        left = QWidget()
+        v = QVBoxLayout(left)
+        v.setContentsMargins(0, 0, 6, 0)
+        self.name = QLabel()
+        v.addWidget(self.name)
+        box = QGroupBox("Function (for all rocking curves)")
+        g = QGridLayout(box)
+        for i, (text, w) in enumerate((("Function", win.rc_shape), ("Peaks", win.rc_peaks))):
+            g.addWidget(QLabel(text), i, 0)
+            g.addWidget(w, i, 1)
+        g.addWidget(win.rc_slope, 2, 0, 1, 2)
+        g.setColumnStretch(1, 1)
+        v.addWidget(box)
+        box = QGroupBox("Values of this measurement")
+        g = QVBoxLayout(box)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["", "Value", "±", "Limits"])
+        self.table.verticalHeader().hide()
+        for c, w in enumerate((170, 110, 76)):
+            self.table.setColumnWidth(c, w)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemChanged.connect(self.edited)
+        g.addWidget(self.table)
+        g.addWidget(QLabel("Ticked values are fitted. A value that you type is kept fixed; tick it to fit it again. Limits: for example 0.5 – 2", wordWrap=True))
+        h = QHBoxLayout()
+        for text, fn, tip in (("All automatic", self.reset, "Forget the fixed values and limits of this measurement"),
+                              ("Use for all ticked", self.for_all, "The same fixed values and limits for every ticked rocking curve")):
+            b = QPushButton(text, autoDefault=False)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            h.addWidget(b)
+        h.addStretch(1)
+        g.addLayout(h)
+        v.addWidget(box, 3)
+        box = QGroupBox("Which function suits best?")
+        g = QVBoxLayout(box)
+        self.ranks = ResultsTable(0, 5)
+        self.ranks.setHorizontalHeaderLabels(["Function", "FWHM (°)", "R²", "Adjusted R²", "ΔBIC"])
+        self.ranks.verticalHeader().hide()
+        self.ranks.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ranks.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.ranks.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.ranks.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.ranks.cellDoubleClicked.connect(lambda r, c: win.rc_shape.setCurrentIndex(win.rc_shape.findText(self.ranks.item(r, 0).text())))
+        g.addWidget(self.ranks)
+        self.hint = QLabel(wordWrap=True)
+        g.addWidget(self.hint)
+        b = QPushButton("Compare functions", autoDefault=False)
+        b.setToolTip("Fit all functions to this measurement and rank them")
+        b.clicked.connect(self.compare)
+        h = QHBoxLayout()
+        h.addWidget(b)
+        h.addStretch(1)
+        g.addLayout(h)
+        v.addWidget(box, 3)
+        self.plot = Plot()
+        sp = QSplitter()
+        self.table.setMinimumHeight(190)
+        self.ranks.setMinimumHeight(190)
+        sp.addWidget(scrolled(left, 480))
+        sp.addWidget(self.plot)
+        sp.setSizes([560, 660])
+        sp.setCollapsible(0, False)
+        self.body.addWidget(sp, 1)
+        h = QHBoxLayout()
+        h.addStretch(1)
+        b = QPushButton("Close", autoDefault=False)
+        b.clicked.connect(self.close)
+        h.addWidget(b)
+        self.body.addLayout(h)
+
+    def sync(self):
+        cur = self.win.current()
+        e = cur if cur is not None and cur.kind == "RC" else self.entry if self.entry in self.win.entries and self.entry.kind == "RC" else \
+            next((e for e in self.win.entries if e.kind == "RC"), None)
+        if e is not self.entry:
+            self.ranks.setRowCount(0)
+            self.hint.setText("Every further value makes R² better. The BIC takes that into account: the function with ΔBIC = 0 is the best compromise.")
+        self.entry = e
+        f = e.result.params.get("fit") if e is not None and e.result else None
+        self.busy = True
+        self.name.setText(f"<b>{html.escape(e.label)}</b>" if e is not None else "")
+        rows = [] if f is None else rc.names(f.shape, f.peaks, f.slope)
+        self.table.setRowCount(len(rows))
+        for i, (n, u) in enumerate(rows):
+            it = QTableWidgetItem(n + (f" ({u})" if u else ""))
+            it.setFlags(Qt.ItemIsEnabled)
+            self.table.setItem(i, 0, it)
+            it = QTableWidgetItem(f"{f.p[i]:.6g}")
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if f.free[i] else Qt.Unchecked)
+            self.table.setItem(i, 1, it)
+            it = QTableWidgetItem("fixed" if not f.free[i] else "at its limit" if f.err[i] != f.err[i] else f"{f.err[i]:.2g}")
+            it.setFlags(Qt.ItemIsEnabled)
+            self.table.setItem(i, 2, it)
+            own = e.setup is not None and n in e.setup.values and e.setup.values[n][2] is not None
+            it = QTableWidgetItem(f"{f.lo[i]:.4g} – {f.hi[i]:.4g}")
+            it.setForeground(QColor("#1E2329" if own else "#A0A6AE"))
+            self.table.setItem(i, 3, it)
+        self.busy = False
+        if f is None:
+            self.plot.redraw(None, "Open a rocking curve first." if e is None else e.error or "No peak was found in this rocking curve.")
+            return
+        r = e.result
+
+        def draw(fig):
+            w, h = fig.get_size_inches() * 72
+            a, b = fig.subplots(2, 1, height_ratios=(3, 1), sharex=True)
+            st = replace(pp.SCREEN, **{**self.win.colors(), "axes": {}})
+            pp.draw_scan(a, r, st, pp.View(scale=self.win.views["RC"].scale), "fit", (w - 70, h * 0.7 - 40))
+            a.set_xlabel("")
+            a.tick_params(labelbottom=False)
+            b.plot(r.x, f.rest, color=pp.GRAY, lw=0.9, gid="data")
+            b.axhline(0, color=pp.INK, lw=0.6)
+            pp._dress(b, st, pp.x_label([r], pp.View()), "Residual", nx=6, ny=3)
+        self.plot.redraw(draw)
+
+    def edited(self, item):
+        f = self.entry.result.params.get("fit") if self.entry is not None and self.entry.result else None
+        if self.busy or f is None or item.column() not in (1, 3):
+            return
+        i = item.row()
+        n = rc.names(f.shape, f.peaks, f.slope)[i][0]
+        s = self.entry.setup
+        if s is None or (s.shape, s.peaks, s.slope) != (f.shape, f.peaks, f.slope):
+            s = rc.Setup(f.shape, f.peaks, f.slope)
+        on, v, lo, hi = s.values.get(n, (True, None, None, None))
+        cell = self.table.item(i, 1)
+        if item.column() == 1:
+            typed = to_float(cell.text())
+            if typed is not None and cell.text().strip() != f"{f.p[i]:.6g}":
+                on, v = False, typed
+            else:
+                on = cell.checkState() == Qt.Checked
+                v = None if on else float(f.p[i])
+        else:
+            x = [to_float(t.replace(",", ".")) for t in re.findall(r"-?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?", re.sub(r"(?<=[\d\s])[-–](?=[\s\d])", " ", item.text()))]
+            lo, hi = x if len(x) == 2 and None not in x and x[0] < x[1] else (None, None)
+        s.values[n] = (on, v, lo, hi)
+        if s.values[n] == (True, None, None, None):
+            del s.values[n]
+        self.entry.setup = s if s.values else None
+        QTimer.singleShot(0, self.win.recalculate)
+
+    def reset(self):
+        if self.entry is not None:
+            self.entry.setup = None
+            self.win.recalculate()
+
+    def for_all(self):
+        if self.entry is not None:
+            for e in self.win.active_kind("RC"):
+                e.setup = deepcopy(self.entry.setup)
+            self.win.recalculate()
+
+    def compare(self):
+        f = self.entry.result.params.get("fit") if self.entry is not None and self.entry.result else None
+        if f is None:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            fits = rc.compare(f.x, f.y, [q[:3] for q in f.parts()], f.slope)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.ranks.setRowCount(len(fits))
+        for i, g in enumerate(fits):
+            wide = max(g.result(), key=lambda q: q.area).fwhm
+            for c, t in enumerate((rc.FUNCTIONS[g.shape][0], f"{wide:.4f}", f"{g.r2:.5f}", f"{g.adjusted:.5f}", f"{g.bic - fits[0].bic:.1f}")):
+                it = QTableWidgetItem(t)
+                if c:
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.ranks.setItem(i, c, it)
+        near = [rc.FUNCTIONS[g.shape][0] for g in fits[1:] if g.bic - fits[0].bic < 6]
+        self.hint.setText(f"{rc.FUNCTIONS[fits[0].shape][0]} suits this curve best" + (f"; {' and '.join(near)} {'is' if len(near) == 1 else 'are'} practically as good" if near else "")
+                          + ". Double-click a row to use that function.")
+
+
+class PhiBox(QWidget):
+    """Order and names of the layers in the phi scan tab"""
+    def __init__(self, win):
+        super().__init__()
+        self.win, self.busy = win, False
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(QLabel("Layers from top to bottom. Drag to change the order, double-click to change the name.", wordWrap=True))
+        h = QHBoxLayout()
+        self.list = QListWidget()
+        self.list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.list.setFixedHeight(92)
+        self.list.model().rowsMoved.connect(lambda *_: QTimer.singleShot(0, self.moved))
+        self.list.itemDoubleClicked.connect(lambda *_: self.rename())
+        h.addWidget(self.list, 1)
+        side = QVBoxLayout()
+        for text, fn in (("Up", lambda: self.shift(-1)), ("Down", lambda: self.shift(1)), ("Name…", self.rename)):
+            b = QPushButton(text)
+            b.clicked.connect(lambda *_, fn=fn: fn())
+            side.addWidget(b)
+        h.addLayout(side)
+        v.addLayout(h)
+        h = QHBoxLayout()
+        h.addWidget(QLabel("Rotation compared with"))
+        self.ref = QComboBox()
+        self.ref.activated.connect(self.ref_chosen)
+        h.addWidget(self.ref, 1)
+        v.addLayout(h)
+
+    def fill(self):
+        group = self.win.active_kind("PHI")
+        names = [n for n, _ in self.win.legend_items(group)]
+        self.busy = True
+        at = self.list.currentRow()
+        self.list.clear()
+        self.ref.clear()
+        for e, n in zip(group, names):
+            it = QListWidgetItem(n)
+            it.setData(Qt.UserRole, self.win.entries.index(e))
+            it.setToolTip(str(e.scan.path))
+            self.list.addItem(it)
+            self.ref.addItem(n, self.win.entries.index(e))
+        self.list.setCurrentRow(min(at, self.list.count() - 1))
+        if (r := self.win.phi_reference()) is not None:
+            self.ref.setCurrentIndex(group.index(r))
+        self.busy = False
+
+    def entries(self):
+        return [self.win.entries[self.list.item(i).data(Qt.UserRole)] for i in range(self.list.count())]
+
+    def moved(self):
+        self.win.phi_order = self.entries()
+        self.win.refresh_view()
+
+    def shift(self, way):
+        i, order = self.list.currentRow(), self.entries()
+        if 0 <= i and 0 <= i + way < len(order):
+            order[i], order[i + way] = order[i + way], order[i]
+            self.win.phi_order = order
+            self.win.refresh_view()
+            self.list.setCurrentRow(i + way)
+
+    def rename(self):
+        if self.list.currentItem() is not None:
+            self.win.edit_legend(self.list.currentItem().data(Qt.UserRole))
+
+    def ref_chosen(self):
+        self.win.phi_ref = self.win.entries[self.ref.currentData()]
+        self.win.refresh_view()
 
 
 class ReferenceDialog(QDialog):
@@ -1117,7 +1791,8 @@ class ReferenceDialog(QDialog):
         self.resize(430, 520)
         v = QVBoxLayout(self)
         v.addWidget(QLabel("The lines come from usual lattice constants at room temperature. Composition and strain move "
-                           "the real peaks, for example those of AlScN away from AlN.", wordWrap=True))
+                           "the real peaks, for example in alloys. A name with a surface, such as Si (100), has only the planes "
+                           "parallel to it.", wordWrap=True))
         self.list = QListWidget()
         for name, (system, cell, _) in MATERIALS.items():
             it = QListWidgetItem(name)
@@ -1128,9 +1803,23 @@ class ReferenceDialog(QDialog):
             self.list.addItem(it)
         v.addWidget(self.list, 1)
         v.addWidget(QLabel("Own lines: 2θ and name, separated by semicolons"))
-        self.own = QLineEdit(win.own_lines, placeholderText="35.90 AlScN 002; 41.68 Al₂O₃ 006")
+        self.own = QLineEdit(win.own_lines, placeholderText="34.42 ZnO 002; 42.91 MgO 200")
         self.own.setToolTip("2θ for Cu Kα1 (1.540593 Å). With another wavelength, XView moves the lines to the right place.")
         v.addWidget(self.own)
+        h = QHBoxLayout()
+        self.near = QDoubleSpinBox(decimals=2, minimum=0.01, maximum=3, singleStep=0.05, suffix=" °")
+        self.near.setValue(win.ref_near)
+        self.near.setToolTip("A line is shown if the scan has a peak not farther away than this.\n"
+                             "Larger for strained or alloyed films, smaller to tell close peaks apart, for example BFO and STO.")
+        h.addWidget(QLabel("Largest distance between line and peak"))
+        h.addWidget(self.near)
+        h.addStretch(1)
+        v.addLayout(h)
+        self.all = QCheckBox("Show all lines, also where the scan has no peak")
+        self.all.setChecked(win.ref_all)
+        self.near.setEnabled(not win.ref_all)
+        self.all.toggled.connect(lambda on: self.near.setEnabled(not on))
+        v.addWidget(self.all)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         b = bb.addButton("Untick all", QDialogButtonBox.ResetRole)
         b.clicked.connect(lambda: [self.list.item(i).setCheckState(Qt.Unchecked) for i in range(self.list.count())])
@@ -1314,12 +2003,13 @@ class ExportDialog(QDialog):
                               ("origin_txt", "Measured and plotted data for Origin, text (.txt)", False),
                               ("results", "Results tables: peaks, thickness, FWHM (CSV)", True),
                               ("each", "Figures per measurement, as shown in the Scan tab", True),
-                              ("compare", "Comparison figures: XRD, XRR, rocking curves", any(len(g) > 1 for g in self.groups.values())),
+                              ("compare", "Comparison figures: XRD, XRR, rocking curves, phi scans", any(len(g) > 1 for g in self.groups.values())),
                               ("grid", "All measurements in one figure, 3 per row", False),
-                              ("csv", "Data and fits, one file per measurement (.csv)", False)):
+                              ("csv", "Data and fits, one file per measurement (.csv)", False),
+                              ("report", "XRR report for every layer model (PDF, HTML and all curves)", False)):
             c = QCheckBox(text)
             c.setChecked(on)
-            if key == "grid" and not many:
+            if key == "grid" and not many or key == "report" and not any(e.result.model for e in entries):
                 c.setEnabled(False)
             self.checks[key] = c
             v.addWidget(c)
@@ -1425,6 +2115,8 @@ class ExportDialog(QDialog):
 
     def compare(self, kind, st):
         group = self.groups[kind]
+        if kind == "PHI":
+            return pp.phi_figure(self.win.legend_items(group), st, self.win.view(kind), self.win.looks(group))
         return pp.compare_figure(self.win.legend_items(group), st, self.win.view(kind), self.win.looks(group))
 
     def preview(self):
@@ -1477,7 +2169,7 @@ class ExportDialog(QDialog):
             seen.add(n.lower())
             names.append(n)
         views = {k: win.view(k) for k in KINDS}
-        short = {"XRD": "XRD", "XRR": "XRR", "RC": "Rocking_curves"}
+        short = {"XRD": "XRD", "XRR": "XRR", "RC": "Rocking_curves", "PHI": "Phi_scans"}
 
         jobs = []                    # ([file names], function)
         slides = fx.Slides() if "pptx" in formats else None
@@ -1506,8 +2198,11 @@ class ExportDialog(QDialog):
         if on["results"]:
             for k, group in self.groups.items():
                 if group:
-                    data(f"{short[k]}_results.csv", lambda p, k=k, g=group: save_table(k, [(e.scan, e.result) for e in g], p))
+                    data(f"{short[k]}_results.csv", lambda p, k=k, g=group: save_table(k, [(n, e.scan, e.result) for e, (n, _) in zip(g, win.legend_items(g))] if k == "PHI" else
+                                                                                       [(e.label, e.scan, e.result) for e in g], p))
             fitted = [(e.label, e.result.model) for e in self.groups["XRR"] if e.result.model]
+            if turns := win.rotations():
+                data("Phi_scans_rotation.csv", lambda p: xp.save_rotations(turns, p))
             if fitted:
                 data("XRR_layer_models.csv", lambda p: xm.save_models(fitted, p))
         for n, e in zip(names, self.entries):
@@ -1518,6 +2213,8 @@ class ExportDialog(QDialog):
                 for part in parts:
                     tail = {"gauss": "_gauss_fit", "fft": "_thickness", "depth": "_density_profile"}.get(part, "")
                     figure(f"{n}{tail}", e.legend, lambda e=e, part=part: pp.scan_figure(e.result, st, views[e.kind], part))
+            if on["report"] and e.result.model:
+                jobs.append(([f"{n}_XRR_report"], lambda e=e: win.write_report(e, out, quiet=True)))
         if on["compare"]:
             for k, group in self.groups.items():
                 if group:
@@ -1583,10 +2280,18 @@ class Main(QMainWindow):
             self.user_palettes = json.loads(self.settings.value("palettes", "") or "{}")
             ColorPopup.recent = json.loads(self.settings.value("recent", "") or "[]")
             saved = json.loads(self.settings.value("views", "") or "{}")
-            self.materials = [m for m in json.loads(self.settings.value("materials", "") or "[]") if m in MATERIALS]
-        except ValueError:
+            known = [n for m in json.loads(self.settings.value("materials", "") or "[]") for n in OLD_NAMES.get(m, (m,))]
+            self.materials = [m for m in known if m in MATERIALS]
+            for n, v in json.loads(self.settings.value("axes", "") or "{}").items():
+                self.axis[n] = pp.Axis(None, None, None, *v)
+        except (ValueError, TypeError, AttributeError):
             self.user_palettes, saved, self.materials = {}, {}, []
         self.own_lines = str(self.settings.value("own_lines", "") or "")
+        self.ref_near = to_number(self.settings.value("ref_near", 0.3)) or 0.3
+        self.ref_all = self.settings.value("ref_all", "false") in (True, "true")
+        self.smooth = {}                                     # {kind: Smoothing}
+        self.phi_order, self.phi_ref = [], None              # chosen by hand
+        self.panels = {}
         self.views = {}
         for kind, view in FIRST_VIEWS.items():
             known = {k: v for k, v in (saved.get(kind) or {}).items() if k in VIEW_KEYS and type(v) in (type(getattr(view, k)), int, float)}
@@ -1639,8 +2344,6 @@ class Main(QMainWindow):
         self.files.itemSelectionChanged.connect(self.selection_changed)
         lv.addWidget(self.files, 1)
 
-        box = QGroupBox("Set type and wavelength")
-        g = QGridLayout(box)
         self.kind_box = QComboBox()
         self.kind_box.addItem("Keep", "")
         for key, name in KINDS.items():
@@ -1652,35 +2355,21 @@ class Main(QMainWindow):
             self.lam_box.addItem(f"{name} Kα1  {a1:g}")
         self.lam_box.lineEdit().setPlaceholderText("Keep")
         self.lam_box.setToolTip("Choose an X-ray tube or type a wavelength in Å.")
-        g.addWidget(QLabel("Type"), 0, 0)
-        g.addWidget(self.kind_box, 0, 1)
-        g.addWidget(QLabel("Wavelength"), 0, 2)
-        g.addWidget(self.lam_box, 0, 3)
-        g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
-        h = QHBoxLayout()
-        for text, fn, tip in (("Apply to all", lambda: self.apply_kind(True), ""),
-                              ("Apply to selected", lambda: self.apply_kind(False), ""),
-                              ("Use file values", self.use_file_values, "Go back to the type and wavelength found in each file.")):
-            b = QPushButton(text)
-            b.setToolTip(tip)
-            b.clicked.connect(fn)
-            h.addWidget(b)
-        g.addLayout(h, 1, 0, 1, 4)
-        lv.addWidget(box)
-
-        box = QGroupBox("Analysis")
-        g = QGridLayout(box)
         self.shape = QComboBox()
         for key, name in SHAPES.items():
             self.shape.addItem(name, key)
-        self.shape.setToolTip("Shape of the fitted peaks (XRD and rocking curves)")
+        self.shape.setToolTip("Shape of the fitted peaks. Rocking curves have their own functions.")
         self.limit = QDoubleSpinBox(decimals=0, minimum=2, maximum=1000, singleStep=1, suffix=" × noise")
-        self.limit.setToolTip("XRD: a peak must stand out this much from the noise. Lower it to find weaker peaks.")
+        self.limit.setToolTip("A peak must stand out this much from the noise")
         self.rc_peaks = QComboBox()
         self.rc_peaks.addItem("One peak", 1)
         self.rc_peaks.addItem("Two peaks", 2)
         self.rc_peaks.setToolTip("Two peaks: for a narrow peak on a broad one. Both widths are given.")
+        self.rc_shape = QComboBox()
+        for key, (name, *_) in rc.FUNCTIONS.items():
+            self.rc_shape.addItem(name, key)
+        self.rc_shape.setCurrentIndex(max(0, self.rc_shape.findData(self.settings.value("rc_shape", "pv"))))
+        self.rc_slope = QCheckBox("Sloping background instead of a constant one")
         self.align = QDoubleSpinBox(decimals=3, minimum=0, maximum=170, singleStep=0.01, suffix=" °")
         self.align.setSpecialValueText("Off")
         self.align.setToolTip("XRD: move every scan so that its peak near this 2θ sits exactly there,\nfor example a known substrate peak. 0 = off.")
@@ -1700,30 +2389,55 @@ class Main(QMainWindow):
         h.addWidget(QLabel("to"))
         h.addWidget(self.r_max)
         self.limit.setValue(5)
-        for i, (name, w) in enumerate((("Peak shape", self.shape), ("Rocking curve", self.rc_peaks), ("Smallest peak", self.limit),
-                                       ("Align peak to", self.align), ("Instrument width", self.width_), ("XRR range", pair))):
-            g.addWidget(QLabel(name), i // 2, 2 * (i % 2))
-            g.addWidget(w, i // 2, 2 * (i % 2) + 1)
-        g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
         self.background = QCheckBox("Subtract background")
         self.background.setToolTip("XRD only")
         self.ka2 = QCheckBox("Kα2 in the beam")
         self.ka2.setToolTip("XRD without a monochromator: every peak is fitted together with its Kα2 partner of half the height.")
         self.cps = QCheckBox("Counts per second")
         self.cps.setToolTip("Divide the counts by the time per point, if the file gives it")
-        h = QHBoxLayout()
-        for w in (self.background, self.ka2, self.cps):
-            h.addWidget(w)
-            w.toggled.connect(self.recalculate)
-        h.addStretch(1)
-        g.addLayout(h, 3, 0, 1, 4)
+        self.width_.setValue(float(to_number(self.settings.value("instrument", 0)) or 0))
+        for w, key in ((self.ka2, "ka2"), (self.cps, "cps")):
+            w.setChecked(self.settings.value(key, "false") in (True, "true"))
         for w in (self.limit, self.align, self.width_, self.r_min, self.r_max):
             w.setKeyboardTracking(False)
             w.valueChanged.connect(self.recalculate)
-        for w in (self.shape, self.rc_peaks):
+        for w in (self.background, self.ka2, self.cps, self.rc_slope):
+            w.toggled.connect(self.recalculate)
+        for w in (self.shape, self.rc_peaks, self.rc_shape):
             w.currentIndexChanged.connect(self.recalculate)
-        lv.addWidget(box)
+        # the quick settings change with the type of data
+        self.box = QGroupBox()
+        g = QVBoxLayout(self.box)
+
+        def line(*things):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            for t in things:
+                h.addWidget(QLabel(t) if isinstance(t, str) else t)
+            h.addStretch(1)
+            g.addWidget(w)
+            return w
+
+        def button(text, fn, tip=""):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda *_: fn())
+            return b
+        self.phi_box = PhiBox(self)
+        g.addWidget(self.phi_box)
+        self.rc_now = QLabel()
+        self.quick = {
+            "XRD": [line("Align peak to", self.align), line(button("Peaks and baseline…", lambda: self.panel(PeaksPanel)), button("Smoothing…", lambda: self.panel(SmoothPanel)))],
+            "XRR": [line("Thickness from 2θ", pair), line(button("Layer model…", self.open_model, "Fit thickness, density and roughness of every layer"),
+                                                          button("Smoothing…", lambda: self.panel(SmoothPanel)))],
+            "RC": [line(self.rc_now), line(button("Rocking curve fit…", self.open_rocking, "Function, fixed values, limits, comparison of functions"),
+                                           button("Smoothing…", lambda: self.panel(SmoothPanel)))],
+            "PHI": [self.phi_box, line(button("Peaks and baseline…", lambda: self.panel(PeaksPanel)), button("Smoothing…", lambda: self.panel(SmoothPanel)))]}
+        self.hidden_on = QLabel(wordWrap=True)                        # settings that are not visible here but change the results
+        self.hidden_on.setStyleSheet("color:#8A5A00")
+        g.addWidget(self.hidden_on)
+        lv.addWidget(self.box)
 
         # ---- right: plots over results
         self.show_xrr = QComboBox()
@@ -1748,7 +2462,7 @@ class Main(QMainWindow):
         self.fit_on = QCheckBox("Fit")
         self.fit_on.setToolTip("Show the fitted curves and the values from the fit")
         self.labels = QCheckBox("Peak labels")
-        self.labels.setToolTip("Write 2θ at every peak")
+        self.labels.setToolTip("Write the position at every peak")
         self.b_refs = QPushButton("Reference lines…")
         self.b_refs.setToolTip("Mark the peaks of known materials")
         self.b_refs.clicked.connect(self.edit_references)
@@ -1759,7 +2473,7 @@ class Main(QMainWindow):
             self.tabs.addTab(self.plots[key], name)
         self.tabs.currentChanged.connect(self.tab_changed)
         self.fit = QTimer(self, singleShot=True, interval=150)
-        self.fit.timeout.connect(lambda: self.tabs.currentIndex() < 4 and self.refresh_plot())
+        self.fit.timeout.connect(lambda: TABS[self.tabs.currentIndex()][0] != "all" and self.refresh_plot())
         for key in ("scan", *KINDS):
             self.plots[key].canvas.mpl_connect("resize_event", lambda *_: self.fit.start())
         self.plots["scan"].canvas.mpl_connect("button_press_event", self.plot_clicked)
@@ -1774,7 +2488,7 @@ class Main(QMainWindow):
         self.b_model.setToolTip("Fit thickness, density and roughness of every layer")
         self.b_model.clicked.connect(self.open_model)
         self.b_axes = QPushButton("Axes…")
-        self.b_axes.setToolTip("Range, increment and minor ticks of the x and y axes")
+        self.b_axes.setToolTip("Titles, ranges and ticks of the x and y axes")
         self.b_axes.clicked.connect(self.open_axes)
         for w in (self.b_model, self.show_xrr, self.show_rc, self.scale, self.x_axis, self.b_axes):
             ch.addWidget(w)
@@ -1802,7 +2516,7 @@ class Main(QMainWindow):
         for w in (self.spread, self.reverse):
             w.toggled.connect(self.colors_changed)
         self.controls, self.controls2 = corner, row2        # moved into the visible tab
-        self.shown_view = None
+        self.shown_view = self.shown_for = None
         for w in (self.scale, self.x_axis):
             w.currentIndexChanged.connect(self.view_changed)
         for w in (self.norm, self.fit_on, self.labels):
@@ -1880,14 +2594,10 @@ class Main(QMainWindow):
         add(m, "E&xit", self.close, QKeySequence.Quit)
 
         m = bar.addMenu("&Import")
-        add(m, "&Files…", self.open_dialog, QKeySequence.Open, "XRD, XRR and rocking curve files of any diffractometer")
+        add(m, "&Files…", self.open_dialog, QKeySequence.Open, "XRD, XRR, rocking curve and phi scan files of any diffractometer")
         add(m, "F&older…", self.open_folder, "Ctrl+Shift+O", "All measurement files in one folder")
         self.m_recent = m.addMenu("&Recent files")
         self.m_recent.aboutToShow.connect(self.fill_recent)
-        if (HERE / "demo").is_dir():
-            m.addSeparator()
-            add(m, "&Demo data (synthetic)", lambda: self.add_files(demo_files(), remember=False))
-
         m = bar.addMenu("&Edit")
         self.a_copy = add(m, "Copy results &table", lambda: self.table.copy(True), "Ctrl+Shift+C", "Ready to paste into Origin or Excel")
         self.a_copyplot = add(m, "Copy &plot as picture", self.copy_plot, "Ctrl+Shift+P", "The visible plot, at 300 dpi")
@@ -1895,9 +2605,6 @@ class Main(QMainWindow):
         self.a_legend = add(m, "&Legend text…", lambda: self.edit_legend(self.selected()[0]))
         self.a_color = add(m, "&Color of selected…", lambda: self.color_menu(self.selected(), self.selected()[0]))
         add(m, "All colors from pale&tte", self.reset_colors)
-        m.addSeparator()
-        self.a_peaks = add(m, "Find peaks &automatically again", self.reset_peaks, None, "Undo the peaks you added or removed in the selected scan")
-        add(m, "Use type and wavelength from &files", self.use_file_values)
 
         m = bar.addMenu("&View")
         group = QActionGroup(self)
@@ -1910,27 +2617,44 @@ class Main(QMainWindow):
         self.tabs.currentChanged.connect(lambda i: self.a_tabs[i].setChecked(True))
         self.a_tabs[self.tabs.currentIndex()].setChecked(True)
         m.addSeparator()
-        self.a_axes = add(m, "&Axes…", self.open_axes, "Ctrl+Shift+A", "Range, increment and minor ticks")
+        self.a_axes = add(m, "&Axes…", self.open_axes, "Ctrl+Shift+A", "Titles, ranges and ticks")
         add(m, "All axes a&utomatic", self.reset_axes)
         add(m, "Reset &zoom", lambda: self.visible_plot().bar.home(), "Ctrl+0")
         add(m, "&Reference lines…", self.edit_references, "Ctrl+R", "Mark the peaks of known materials")
 
+        m = bar.addMenu("&Analysis")
+        add(m, "&Peaks and baseline…", lambda: self.panel(PeaksPanel), "Ctrl+B", "Peak sensitivity, peak shape, background, area of a peak")
+        self.a_peaks = add(m, "Find peaks &automatically again", self.reset_peaks, None, "Undo the peaks you added or removed in the selected scan")
+        m.addSeparator()
+        self.a_rocking = add(m, "&Rocking curve fit…", self.open_rocking, "Ctrl+G", "Function, fixed values, limits, comparison of functions")
+        self.a_model = add(m, "XRR &layer model…", self.open_model, "Ctrl+L", "Fit thickness, density and roughness of every layer")
+        self.a_report = add(m, "XRR rep&ort…", self.save_report, "Ctrl+Shift+R", "Report of the fitted layer model with drawings and all curves")
+        m.addSeparator()
+        add(m, "&Smoothing…", lambda: self.panel(SmoothPanel), "Ctrl+M", "Moving average, Savitzky-Golay or Gauss")
+
         m = bar.addMenu("&Tools")
         add(m, "&Calculator…", self.open_calculator, "Ctrl+K", "2θ, d and q, lattice constant, crystallite size, thickness, density")
-        self.a_model = add(m, "XRR &layer model…", self.open_model, "Ctrl+L", "Fit thickness, density and roughness of every layer")
         self.a_header = add(m, "File &header…", lambda: HeaderDialog(self, self.current()).exec(), "Ctrl+I",
                             "All settings and values the diffractometer wrote in the selected file")
+
+        m = bar.addMenu("&Settings")
+        add(m, "&Type and wavelength…", lambda: self.panel(KindPanel), "Ctrl+T", "If XView took a file for the wrong type, or the file has no wavelength")
+        add(m, "&Diffractometer…", lambda: self.panel(MachinePanel), None, "Instrument width, Kα2, counts per second")
         add(m, "My &palettes…", self.edit_palettes)
         m.addSeparator()
         add(m, "&Reset all settings…", self.reset_settings)
 
         m = bar.addMenu("&Help")
+        add(m, "User &manual (PDF)", self.open_manual, None, "Step by step, with pictures. For reading and printing")
         add(m, "&User guide", lambda: self.open_guide(), QKeySequence.HelpContents)
         add(m, "How the &values are calculated", lambda: self.open_guide("Calculations"))
         add(m, "Which &files can be opened", lambda: self.open_guide("Files"))
         add(m, "&Keyboard shortcuts", self.show_shortcuts)
         m.addSeparator()
         self.a_update = add(m, "&Check for updates…", self.check_updates)
+        self.a_auto = add(m, "Check for updates at the &start", self.set_auto_update, None, "Once a day. Sends nothing about you or your measurements")
+        self.a_auto.setCheckable(True)
+        self.a_auto.setChecked(self.settings.value("auto_update", "true") in (True, "true"))
         add(m, "&Report a problem", lambda: QDesktopServices.openUrl(QUrl(f"{SOURCE}/issues")))
         add(m, "&Licenses", self.show_licenses)
         add(m, f"&About {APP}", self.about)
@@ -1957,6 +2681,8 @@ class Main(QMainWindow):
             a.setEnabled(cur is not None)
         self.a_peaks.setEnabled(cur is not None and bool(cur.add or cur.hide))
         self.a_model.setEnabled(any(e.kind == "XRR" for e in self.entries))
+        self.a_rocking.setEnabled(any(e.kind == "RC" for e in self.entries))
+        self.a_report.setEnabled(any(e.result and e.result.model for e in self.entries))
         self.a_export.setEnabled(self.b_export.isEnabled())
         self.a_clear.setEnabled(bool(self.entries))
         self.a_copy.setEnabled(self.table.rowCount() > 0)
@@ -2003,6 +2729,7 @@ class Main(QMainWindow):
 
     def reset_axes(self):
         self.axis = {}
+        self.save_axes()
         if self.axes_dialog is not None:
             self.axes_dialog.shown = None
         self.refresh_plot()
@@ -2037,7 +2764,7 @@ class Main(QMainWindow):
     def about_text(self):
         import PySide6
         return (f"<h2 style='margin-bottom:0'>{APP}</h2><p style='margin-top:2px'>Version {VERSION}</p>"
-                "<p>Analysis and plotting of X-ray diffraction (XRD), X-ray reflectivity (XRR) and rocking curves, "
+                "<p>Analysis and plotting of X-ray diffraction (XRD), X-ray reflectivity (XRR), rocking curves and phi scans, "
                 "from the files of Rigaku, Bruker, Malvern Panalytical and other diffractometers.</p>"
                 "<p>Developed by <b>Shahbaz Afzal</b>, PhD student in Professor Changjian LI’s group, Department of Materials Science "
                 "and Engineering, Southern University of Science and Technology (SUSTech), Shenzhen, China</p>"
@@ -2049,8 +2776,8 @@ class Main(QMainWindow):
                 f"<p>Website: <a href='{WEBSITE}'>{WEBSITE}</a><br>"
                 f"Email: <a href='mailto:{EMAIL}?subject={APP}%20{VERSION}'>{EMAIL}</a></p>")
 
-    def check_updates(self):
-        """Asks GitHub for the newest version. Runs only when the user asks for it, and sends nothing about the user."""
+    def ask_github(self):
+        """The list of releases. Sends nothing about the user"""
         if self.net is None:
             QNetworkProxyFactory.setUseSystemConfiguration(True)
             self.net = QNetworkAccessManager(self)
@@ -2058,8 +2785,53 @@ class Main(QMainWindow):
         request.setHeader(QNetworkRequest.UserAgentHeader, APP)
         request.setRawHeader(b"Accept", b"application/vnd.github+json")
         request.setTransferTimeout(20000)
+        return self.net.get(request)
+
+    def set_auto_update(self, *_):
+        self.settings.setValue("auto_update", self.a_auto.isChecked())
+
+    def look_for_update(self):
+        """At the start, once a day: a window appears only if there is a newer version. Without internet nothing happens."""
+        today = time.strftime("%Y-%m-%d")
+        if not self.a_auto.isChecked() or self.settings.value("update_day", "") == today:
+            return
+        reply = self.ask_github()
+
+        def done():
+            reply.deleteLater()
+            if reply.error() != QNetworkReply.NoError:
+                return                                    # tried again at the next start
+            try:
+                new = newer_version(json.loads(bytes(reply.readAll())))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return
+            self.settings.setValue("update_day", today)
+            if new and new[0] != self.settings.value("update_skip", ""):
+                self.offer_update(*new)
+        reply.finished.connect(done)
+
+    def offer_update(self, tag, url):
+        box = QMessageBox(self)
+        box.setWindowTitle(f"{APP} update")
+        box.setIconPixmap(self.windowIcon().pixmap(48, 48))
+        box.setText(f"<b>{APP} {tag.lstrip('v')} is available. Update now?</b>")
+        box.setInformativeText(f"You have version {VERSION}. If you choose Yes, your browser downloads the new version. "
+                               + ("Then close XView and open the downloaded file. It replaces the old version, and your settings are kept."
+                                  if url.endswith("_Setup.exe") else "Your settings are kept."))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.Yes)
+        never = QCheckBox("Do not ask again for this version")
+        box.setCheckBox(never)
+        answer = box.exec()
+        if answer == QMessageBox.Yes:
+            QDesktopServices.openUrl(QUrl(url))
+        elif never.isChecked():
+            self.settings.setValue("update_skip", tag)
+
+    def check_updates(self):
+        """Help → Check for updates"""
         self.a_update.setEnabled(False)
-        reply = self.net.get(request)
+        reply = self.ask_github()
         wait = QProgressDialog("Checking for updates…", "Cancel", 0, 0, self)
         wait.setWindowTitle(APP)
         wait.setWindowModality(Qt.WindowModal)
@@ -2081,12 +2853,15 @@ class Main(QMainWindow):
         try:
             if reply.error() != QNetworkReply.NoError:
                 raise ValueError(reply.errorString())
-            tag = newest_release(json.loads(bytes(reply.readAll())))
+            data = json.loads(bytes(reply.readAll()))
+            tag, new = newest_release(data), newer_version(data)
         except (ValueError, KeyError, TypeError, AttributeError):
             self.update_box("Could not check for updates.", "GitHub did not answer. Check your internet connection and try "
                             "again, or look at the releases page yourself.", "Open releases page", page)
             return
-        if tag and version_key(tag) > version_key(VERSION):
+        if new:
+            self.offer_update(*new)
+        elif tag and version_key(tag) > version_key(VERSION):                  # published, but the files are still being built
             self.update_box(f"{APP} {tag.lstrip('v')} is available.", f"You have version {VERSION}. Download the new Setup file, "
                             f"close {APP} and run it. Your settings are kept.", "Open download page", f"{page}/tag/{tag}")
         else:
@@ -2113,6 +2888,36 @@ class Main(QMainWindow):
         box.setStandardButtons(QMessageBox.Close)
         box.exec()
 
+    def open_manual(self):
+        """Opens a copy, because the files of the portable program are deleted when it closes."""
+        copy = Path(tempfile.gettempdir()) / f"{APP}_{VERSION}_Manual.pdf"
+        try:
+            shutil.copyfile(HERE / MANUAL, copy)
+        except OSError:                       # still open in the PDF reader from the last time
+            pass
+        if not copy.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(copy))):
+            QMessageBox.information(self, APP, "The manual could not be opened. Is a PDF reader installed?\n\nThe same topics are in Help → User guide.")
+
+    def panel(self, cls):
+        """Open one of the small windows"""
+        if cls not in self.panels:
+            self.panels[cls] = cls(self)
+        self.panels[cls].open()
+
+    def open_rocking(self):
+        if not any(e.kind == "RC" for e in self.entries):
+            QMessageBox.information(self, APP, "Open a rocking curve first.")
+            return
+        cur = self.current()
+        if cur is None or cur.kind != "RC":
+            self.files.selectRow(next(i for i, e in enumerate(self.entries) if e.kind == "RC"))
+        self.panel(RockingPanel)
+
+    def save_axes(self):
+        """Titles and ticks are kept for the next time, ranges are not"""
+        keep = {n: [a.minor, a.title, a.major_dir, a.minor_dir] for n, a in self.axis.items() if a.look() != pp.Axis()}
+        self.settings.setValue("axes", json.dumps(keep))
+
     def reset_settings(self):
         if QMessageBox.question(self, APP, "Reset colors, axes, plot and figure settings, reference lines and the recent file list to the "
                                 "defaults, and delete your own palettes?\n\nThe open measurements stay. "
@@ -2120,6 +2925,15 @@ class Main(QMainWindow):
             return
         self.settings.clear()
         self.user_palettes, self.axis, ColorPopup.recent, self.materials, self.own_lines = {}, {}, [], [], ""
+        self.ref_near, self.ref_all, self.smooth = 0.3, False, {}
+        self.busy = True
+        for w, v in ((self.width_, 0), (self.align, 0), (self.limit, 5), (self.r_min, 0), (self.r_max, 0)):
+            w.setValue(v)
+        for w in (self.ka2, self.cps, self.background, self.rc_slope):
+            w.setChecked(False)
+        for w, v in ((self.shape, "pv"), (self.rc_shape, "pv"), (self.rc_peaks, 1)):
+            w.setCurrentIndex(w.findData(v))
+        self.busy = False
         self.views, self.shown_view = {k: replace(v) for k, v in FIRST_VIEWS.items()}, None
         for b in (self.c_data, self.c_fit):
             b.set(None)
@@ -2203,6 +3017,8 @@ class Main(QMainWindow):
     def legend_items(group):
         """[(legend text, result), ...] of the comparison. A beginning that all names share is left out."""
         names = [e.label for e in group]
+        if group and group[0].kind == "PHI":
+            return [(e.legend_text or pp.shorten(e.result.params["name"], 60), e.result) for e in group]
         if len(group) > 1:
             k = min(map(len, names))
             while k and (len({n[:k] for n in names}) > 1 or names[0][k - 1] not in "_- ."):
@@ -2213,8 +3029,10 @@ class Main(QMainWindow):
 
     def edit_legend(self, row):
         e = self.entries[row]
-        text, ok = QInputDialog.getText(self, "Legend text", f"Legend text for {e.label}\n(leave empty for automatic):",
-                                        text=e.legend_text)
+        phi = e.kind == "PHI" and e.result
+        text, ok = QInputDialog.getText(self, "Name of the layer" if phi else "Legend text",
+                                        f"{'Name' if phi else 'Legend text'} for {e.label}\n(leave empty for automatic):",
+                                        text=e.legend_text or (e.result.params["name"] if phi else ""))
         if ok:
             e.legend_text = text.strip()
             self.refresh_view()
@@ -2238,6 +3056,14 @@ class Main(QMainWindow):
         m.addAction("Set color…", lambda: self.color_menu(rows, rows[0]))
         m.addAction("Legend text…", lambda: self.edit_legend(rows[0]))
         m.addAction("Set all colors from palette", self.reset_colors)
+        m.addSeparator()
+        sub = m.addMenu("Type")
+        kinds = {self.entries[r].kind_set for r in rows}
+        for name, key in (("As found in the file", None), *((n, k) for k, n in KINDS.items())):
+            a = sub.addAction(name, lambda key=key: self.set_kind(rows, key))
+            a.setCheckable(True)
+            a.setChecked(kinds == {key})
+        m.addAction("Wavelength…", lambda: self.set_wavelength(rows))
         m.addSeparator()
         m.addAction("Remove", self.remove)
         m.exec(self.files.viewport().mapToGlobal(pos))
@@ -2332,7 +3158,57 @@ class Main(QMainWindow):
         entry.run(self.options())
         self.refresh_view()
 
+    def save_report(self):
+        cur = self.current()
+        ready = [e for e in self.entries if e.result and e.result.model]
+        e = cur if cur in ready else ready[0] if ready else None
+        if e is None:
+            QMessageBox.information(self, APP, "Fit a layer model first (Analysis → XRR layer model).")
+            return
+        base = QFileDialog.getExistingDirectory(self, f"Where to save the report of {e.label}", str(e.scan.path.parent))
+        if base:
+            self.write_report(e, Path(base))
+
+    def write_report(self, e, base, quiet=False):
+        """One folder with the report and all curves"""
+        name = re.sub(r'[<>:"/\\|?*]', "_", e.label)
+        folder, k = base / f"{name}_XRR_report", 2
+        while folder.exists() and not quiet:
+            folder, k = base / f"{name}_XRR_report_{k}", k + 1
+        r = replace(e.result, x=e.scan.x, y=e.scan.y, unit=e.scan.unit, smooth=None,
+                    fits=[(e.scan.x, xm.Problem(e.model, e.scan.x, e.scan.y, e.lam).curve(e.scan.x))])
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            files = xr.save_report(folder, e.legend, e.scan, r, e.lam, f"{APP} {VERSION}", {k: v for k, v in self.colors().items() if k != "axes"})
+        except OSError as err:
+            QApplication.restoreOverrideCursor()
+            if quiet:
+                raise
+            QMessageBox.warning(self, APP, f"The report could not be saved:\n{err}")
+            return []
+        QApplication.restoreOverrideCursor()
+        if not quiet:
+            self.exported(folder, len(files), f"The report is saved:\n{folder}\n\nOpen XRR_report.pdf or XRR_report.html first. The other files are its pictures and curves.")
+        return files
+
     # ---- type, wavelength, peaks ----------------------------------------
+    def set_kind(self, rows, kind):
+        for r in rows:
+            self.entries[r].kind_set = kind
+        self.recalculate()
+        self.selection_changed()
+
+    def set_wavelength(self, rows):
+        text, ok = QInputDialog.getText(self, "Wavelength", "Wavelength in Å (leave empty for the value in the file):",
+                                        text=show_number(round(self.entries[rows[0]].lam, 6)))
+        v = to_number(text) if text.strip() else None
+        if ok and (v is None and not text.strip() or v is not None and 0.1 <= v <= 5):
+            for r in rows:
+                self.entries[r].lam_set = v
+            self.recalculate()
+        elif ok:
+            QMessageBox.information(self, APP, "The wavelength must be a number in Å, for example 1.540593.")
+
     def apply_kind(self, everything):
         kind = self.kind_box.currentData()
         text = self.lam_box.currentText().strip()
@@ -2409,6 +3285,9 @@ class Main(QMainWindow):
             self.materials, self.own_lines = d.chosen(), d.own.text().strip()
             self.settings.setValue("materials", json.dumps(self.materials))
             self.settings.setValue("own_lines", self.own_lines)
+            self.ref_near, self.ref_all = d.near.value(), d.all.isChecked()
+            self.settings.setValue("ref_near", self.ref_near)
+            self.settings.setValue("ref_all", self.ref_all)
             self.recalculate()
 
     def references(self):
@@ -2418,7 +3297,8 @@ class Main(QMainWindow):
     def options(self):
         return Options(shape=self.shape.currentData(), background=self.background.isChecked(), limit=self.limit.value(),
                        ka2=self.ka2.isChecked(), instrument=self.width_.value(), align=self.align.value(), cps=self.cps.isChecked(),
-                       refs=self.references(), r_min=self.r_min.value(), r_max=self.r_max.value(), rc_peaks=self.rc_peaks.currentData())
+                       refs=self.references(), ref_near=self.ref_near, r_min=self.r_min.value(), r_max=self.r_max.value(), rc_peaks=self.rc_peaks.currentData(),
+                       rc_shape=self.rc_shape.currentData(), rc_slope=self.rc_slope.isChecked(), smooth=dict(self.smooth))
 
     def rebuild(self, select=None):
         self.busy = True
@@ -2441,7 +3321,11 @@ class Main(QMainWindow):
         self.recalculate()
 
     def recalculate(self, *_):
+        if self.busy:
+            return
         opt = self.options()
+        for key, v in (("instrument", opt.instrument), ("ka2", opt.ka2), ("cps", opt.cps), ("rc_shape", opt.rc_shape)):
+            self.settings.setValue(key, v)
         self.busy = True
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -2450,7 +3334,7 @@ class Main(QMainWindow):
                 fixed = Qt.ItemIsSelectable | Qt.ItemIsEnabled
                 it = self.files.item(i, 1)
                 it.setFlags(fixed)
-                it.setText({"RC": "Rocking"}.get(e.kind, e.kind) + {"PHI": " φ", "CHI": " χ"}.get(e.scan.axis if e.kind == "RC" else "", ""))
+                it.setText({"RC": "Rocking", "PHI": "Phi"}.get(e.kind, e.kind) + {"PHI": " φ", "CHI": " χ"}.get(e.scan.axis if e.kind == "RC" else "", ""))
                 it.setToolTip("Chosen by you" if e.kind_set else "Found from the scan axis, the angle range and the file name")
                 it = self.files.item(i, 2)
                 it.setText(show_number(round(e.lam, 6)))
@@ -2475,7 +3359,29 @@ class Main(QMainWindow):
 
     def active_kind(self, kind):
         """Ticked measurements of one kind that could be calculated"""
-        return [e for e in self.entries if e.use and e.result and e.kind == kind]
+        group = [e for e in self.entries if e.use and e.result and e.kind == kind]
+        if kind == "PHI":                      # films usually have wider peaks than the substrate, so they come first
+            wide = {id(e): e.result.params["width"] if e.result.peaks else 1e9 for e in group}
+            group.sort(key=lambda e: -wide[id(e)])
+            if self.phi_order:
+                place = {id(e): i for i, e in enumerate(self.phi_order)}
+                group.sort(key=lambda e: place.get(id(e), len(place)))
+        return group
+
+    def phi_reference(self):
+        """The layer that the others are compared with: chosen by hand, or the lowest one"""
+        group = self.active_kind("PHI")
+        return self.phi_ref if self.phi_ref in group else group[-1] if group else None
+
+    def rotations(self):
+        """[(layer, reference, angle, uncertainty), ...]"""
+        group, ref = self.active_kind("PHI"), self.phi_reference()
+        names = {id(e): n for e, (n, _) in zip(group, self.legend_items(group))}
+        out = []
+        for e in group:
+            if e is not ref and (v := xp.rotation(e.result, ref.result)):
+                out.append((names[id(e)], names[id(ref)], *v))
+        return out
 
     def active(self):
         return [e for e in self.entries if e.use and e.result]
@@ -2515,11 +3421,48 @@ class Main(QMainWindow):
             self.files.item(i, 5).setIcon(strip_icon([c], 28, 14) if c else QIcon())
         self.busy = False
         self.fill_table()
-        notes = [] if cur is None else (cur.result.notes if cur.result else [cur.error])
-        self.note.setVisible(bool(notes))
+        self.show_note()
         self.sync_menus()
-        self.note.setText("" if cur is None else f"<b>{html.escape(cur.label)}</b>: " + "<br>".join(map(html.escape, notes)))
+        self.show_quick()
         self.refresh_plot()
+        for p in self.panels.values():
+            if p.isVisible():
+                p.sync()
+
+    def show_note(self):
+        cur = self.current()
+        notes = [] if cur is None else (cur.result.notes if cur.result else [cur.error])
+        text = f"<b>{html.escape(cur.label)}</b>: " + "<br>".join(map(html.escape, notes)) if notes else ""
+        if TABS[self.tabs.currentIndex()][0] == "PHI" and (turns := self.rotations()):
+            text = "<b>In-plane rotation</b>: " + "<br>".join(f"{html.escape(a)} is turned by {v:.2f}°" + (f" ± {max(e, 0.01):.2f}°" if e == e else "")
+                                                              + f" compared with {html.escape(b)}" for a, b, v, e in turns) + ("<br>" + text if text else "")
+        self.note.setVisible(bool(text))
+        self.note.setText(text)
+
+    def show_quick(self):
+        """The settings on the left for the type of data on the screen"""
+        tab, kind = TABS[self.tabs.currentIndex()][0], self.table_kind()
+        self.box.setVisible(tab != "all")
+        self.box.setTitle(KINDS[kind])
+        for w in {id(w): w for rows in self.quick.values() for w in rows}.values():
+            w.setVisible(w in self.quick[kind])
+        two = self.rc_peaks.currentData() == 2
+        self.rc_now.setText(f"Function: <b>{self.rc_shape.currentText()}</b>, {'two peaks' if two else 'one peak'}")
+        if kind == "PHI":
+            self.phi_box.fill()
+        on = []
+        if self.cps.isChecked():
+            on.append("counts per second")
+        if kind == "XRD":
+            on += ["Kα2 in the beam"] * self.ka2.isChecked() + ["background subtracted"] * self.background.isChecked()
+            on += [f"instrument width {self.width_.value():g}°"] * (self.width_.value() > 0)
+        if kind in ("XRD", "PHI") and self.limit.value() != 5:
+            on.append(f"peak limit {self.limit.value():g} × noise")
+        how = self.smooth.get(kind)
+        if how and how.method:
+            on.append(f"smoothed over {how.points} points" + (", also for the calculation" if how.fit else ""))
+        self.hidden_on.setVisible(bool(on))
+        self.hidden_on.setText("On: " + ", ".join(on))
 
     def fill_table(self):
         """Peaks of the selected XRD scan (or of all ticked ones in the XRD tab); one row per measurement for XRR and rocking curves"""
@@ -2529,11 +3472,11 @@ class Main(QMainWindow):
             if v is None or v != v:
                 return "–"
             digits = {"x": ".4f", "center": ".4f", "d": ".5f", "fwhm": ".4f", "direct": ".4f", "gauss": ".4f", "tc": ".3f", "arcsec": ".1f",
-                      "r2": ".5f", "gauss_r2": ".5f", "eta": ".0f"}.get(key, ".4g")
+                      "r2": ".5f", "gauss_r2": ".5f", "eta": ".0f", "gap": ".3f", "share": ".1f"}.get(key, ".4g")
             return format(v, digits).replace("-", "−")
         kind, cur = self.table_kind(), self.current()
         group = self.active_kind(kind)
-        if kind == "XRD" and TABS[self.tabs.currentIndex()][0] == "scan":
+        if kind in ("XRD", "PHI") and TABS[self.tabs.currentIndex()][0] == "scan":
             group = [cur] if cur is not None and cur.result else []
         if TABS[self.tabs.currentIndex()][0] == "scan" and kind == "XRR" and cur is not None and cur.result and cur.result.model:
             self.fill_layers(cur.result.model)
@@ -2546,10 +3489,11 @@ class Main(QMainWindow):
         self.table.setColumnCount(len(heads))
         self.table.setHorizontalHeaderLabels(heads)
         self.table.setRowCount(len(rows))
+        names = {id(e): n for e, (n, _) in zip(group, self.legend_items(group))} if kind == "PHI" else {}
         for r, (e, row) in enumerate(rows):
-            for c, t in enumerate([e.label] + row):
+            for c, t in enumerate([names.get(id(e), e.label)] + row):
                 it = QTableWidgetItem(t)
-                if c and cols[c - 1][0] != "ref":
+                if c and cols[c - 1][0] not in ("ref", "func"):
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if e is cur and len(group) > 1:
                     f = it.font()
@@ -2575,6 +3519,8 @@ class Main(QMainWindow):
     def tab_changed(self, *_):
         if not self.busy:
             self.fill_table()
+            self.show_note()
+            self.show_quick()
             self.sync_menus()
             self.refresh_plot()
 
@@ -2584,15 +3530,18 @@ class Main(QMainWindow):
         if kind is None:
             return
         old, scale = self.views[kind], self.scale.currentData()
+        which = "tags" if TABS[self.tabs.currentIndex()][0] in KINDS else "labels"
         self.views[kind] = replace(old, scale=scale, x=self.x_axis.currentData(), norm=self.norm.isChecked(),
-                                   offset=self.offset.value(), fit=self.fit_on.isChecked(), labels=self.labels.isChecked())
+                                   offset=self.offset.value(), fit=self.fit_on.isChecked(), **{which: self.labels.isChecked()})
         self.settings.setValue("views", json.dumps({k: {n: getattr(v, n) for n in VIEW_KEYS} for k, v in self.views.items()}))
         self.refresh_plot()
 
     def show_view(self, kind):
         """Put the settings of this kind of data into the controls."""
-        if kind == self.shown_view:
+        tab = TABS[self.tabs.currentIndex()][0] in KINDS
+        if (kind, tab) == self.shown_for and self.shown_view:
             return
+        self.shown_for = kind, tab
         self.shown_view = None                    # the changes below are not made by the user
         v = self.views[kind]
         for box, items, value in ((self.scale, SCALES[kind], v.scale), (self.x_axis, X_AXES[kind], v.x)):
@@ -2603,11 +3552,11 @@ class Main(QMainWindow):
         self.norm.setChecked(v.norm)
         self.offset.setValue(v.offset)
         self.fit_on.setChecked(v.fit)
-        self.labels.setChecked(v.labels)
+        self.labels.setChecked(v.tags if tab else v.labels)
         self.shown_view = kind
 
     def view(self, kind):
-        return replace(self.views[kind], refs=self.references() if kind == "XRD" else ())
+        return replace(self.views[kind], refs=self.references() if kind == "XRD" else (), all_refs=self.ref_all)
 
     def parts(self, kind, entry=None):
         """The plots of one measurement: "fit", "gauss", "fft" """
@@ -2617,11 +3566,11 @@ class Main(QMainWindow):
                 parts = [p for p in parts if p != "depth"] or ["fit"]
             return parts
         if kind == "RC":
-            return ["fit"] if self.rc_peaks.currentData() == 2 else self.show_rc.currentData().split("|")
+            return ["fit"] if self.rc_peaks.currentData() == 2 or self.rc_shape.currentData() == "g" else self.show_rc.currentData().split("|")
         return ["fit"]
 
     def part_title(self, part, two):
-        return {"gauss": "Gauss fit", "fit": f"{SHAPES[self.shape.currentData()]} fit", "fft": "Thickness", "depth": "Density"}[part] if two else ""
+        return {"gauss": "Gauss fit", "fit": f"{self.rc_shape.currentText()} fit", "fft": "Thickness", "depth": "Density"}[part] if two else ""
 
     def refresh_plot(self, *_):
         if self.busy:
@@ -2633,13 +3582,15 @@ class Main(QMainWindow):
         scan, compare = key == "scan", key in KINDS
         self.show_xrr.setVisible(scan and kind == "XRR")
         self.b_model.setVisible(kind == "XRR" and key != "all")
-        self.show_rc.setVisible(scan and kind == "RC" and self.rc_peaks.currentData() == 1)
-        for w in (self.scale, self.x_axis):
-            w.setVisible(key != "all")
-        for w in (self.norm, self.offset, self.offset_label, self.pal_label, self.pal, self.spread, self.reverse):
+        self.show_rc.setVisible(scan and kind == "RC" and self.rc_peaks.currentData() == 1 and self.rc_shape.currentData() != "g")
+        self.scale.setVisible(key != "all")
+        self.x_axis.setVisible(key != "all" and kind != "PHI")
+        for w in (self.pal_label, self.pal, self.spread, self.reverse):
             w.setVisible(compare)
+        for w in (self.norm, self.offset, self.offset_label):
+            w.setVisible(compare and kind != "PHI")
         self.fit_on.setVisible(scan)
-        self.labels.setVisible(scan and kind == "XRD")
+        self.labels.setVisible(key != "all" and kind in ("XRD", "PHI"))
         self.b_refs.setVisible(kind == "XRD" and key != "all")
         self.b_refs.setText("Reference lines (set)…" if self.references() else "Reference lines…")
         for w in (self.c_data, self.c_fit):
@@ -2651,8 +3602,8 @@ class Main(QMainWindow):
         plot, good = self.plots[key], self.active()
         style = self.colors()
         if not self.entries:
-            plot.redraw(None, "Open XRD, XRR or rocking curve files of any diffractometer, or drop them here.\n\n"
-                        ".raw   .ras   .rasx   .brml   .xrdml   .uxd   .asc   .txt   .xy   .csv   .xlsx")
+            plot.redraw(None, "Open or drop files here: XRD, XRR, rocking curves or phi scans of any diffractometer\n\n"
+                        ".raw   .ras   .rasx   .brml   .xrdml   .uxd   .asc   .txt   .xy   .csv   .xlsx", logo=True)
         elif scan and cur is None:
             plot.redraw(None, "Select a measurement in the list.")
         elif scan:
@@ -2674,6 +3625,9 @@ class Main(QMainWindow):
             def many(f):
                 w, h = f.get_size_inches() * 72
                 st = replace(pp.SCREEN, **style)
+                if key == "PHI":
+                    pp.phi_figure(self.legend_items(group), st, self.view(key), self.looks(group), f)
+                    return
                 ax = f.add_subplot()
                 pp.draw_compare(ax, self.legend_items(group), st, self.view(key), self.looks(group), (w - 70, h - 55))
                 if pp.has_legend(ax):
@@ -2681,7 +3635,7 @@ class Main(QMainWindow):
                 else:
                     f.suptitle(group[0].legend, fontsize=11, color=pp.INK)
             plot.redraw(many, "" if group else f"No {NOUNS[key]} is ticked.\nIf XView took a file for another type, "
-                        "change it on the left under “Set type and wavelength”.")
+                        "right-click the file and choose its type.")
         else:
             cols = min(3, len(good))
             rows = -(-len(good) // cols)
@@ -2756,44 +3710,59 @@ def light_palette():
 
 
 def self_test():
-    """XView --selftest: opens the demo files and saves every kind of output. Exit code 0 = all fine."""
+    """XView --selftest: made-up curves, every window, every kind of output. Exit code 0 = all fine."""
     import os
-    import tempfile
+    import xv_synthetic
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QApplication(sys.argv[:1])
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "out"
+
+        def fail(*args):
+            raise RuntimeError(args[-1])     # no window to click on during a test
+        QMessageBox.warning = QMessageBox.information = QMessageBox.question = fail
         win = Main(QSettings(str(Path(d) / "test.ini"), QSettings.IniFormat))
-        win.materials = ["AlN", "Al₂O₃ (sapphire)"]
-        win.add_files(demo_files(), remember=False)
+        win.materials = ["ZnO", "MgO"]
         win.show()
+        app.processEvents()
+        win.add_files(xv_synthetic.write(d), remember=False)
         assert win.entries[0].scan.path.name in win.windowTitle()
         kinds = {e.kind for e in win.entries if e.result}
-        assert kinds == set(KINDS), f"demo files: {kinds}"
+        assert kinds == set(KINDS), f"kinds: {kinds}"
+        assert [round(v) for *_, v, _ in win.rotations()] == [45, 0], "in-plane rotation"
         e = next(e for e in win.entries if e.kind == "XRR")
+        e.model = xm.new_model(["ZnO", "Si (100)"], [23.5])
+        xm.start_values(e.model, e.scan.x, e.scan.y, e.lam)
         dialog = ModelDialog(win, e)
+        dialog.keep_model()
         dialog.start(refine=True)
         while dialog.steps:
             dialog.work()
-        assert e.result.model.fitted and abs(e.model.layers[0].thickness.value - 20) < 0.5, "layer model"
+        assert e.result.model.fitted and abs(e.model.layers[0].thickness.value - 24) < 0.5, "layer model"
         dialog.close()
+        for cls in (KindPanel, MachinePanel, PeaksPanel, SmoothPanel):
+            win.panel(cls)
+        win.open_rocking()
+        win.panels[RockingPanel].compare()
+        assert win.panels[RockingPanel].ranks.rowCount() == len(rc.FUNCTIONS)
+        win.smooth["XRD"] = Smoothing("sg", 9)
+        win.recalculate()
+        win.open_axes()
         for i in range(win.tabs.count()):
             win.tabs.setCurrentIndex(i)
             app.processEvents()
+        for p in (*win.panels.values(), win.axes_dialog):
+            p.close()
         box = ExportDialog(win, win.active(), win.current())
         for c in (*box.checks.values(), *box.fmt.values()):
             c.setChecked(True)
         box.dpi.setValue(100)
         box.folder.setText(str(out))
         win.exported = lambda *_: None
-
-        def fail(*args):
-            raise RuntimeError(args[-1])     # no window to click on during a test
-        QMessageBox.warning = QMessageBox.information = QMessageBox.question = fail
         box.go()
-        files = list(out.iterdir())
-        assert len(files) > 60 and all(f.stat().st_size for f in files), f"only {len(files)} files saved"
-        assert {f.suffix for f in files} == {".xlsx", ".txt", ".csv", ".tiff", ".jpg", ".png", ".pdf", ".svg", ".pptx"}
+        files = [f for f in out.rglob("*") if f.is_file()]
+        assert len(files) > 80 and all(f.stat().st_size for f in files), f"only {len(files)} files saved"
+        assert {f.suffix for f in files} == {".xlsx", ".txt", ".csv", ".tiff", ".jpg", ".png", ".pdf", ".svg", ".pptx", ".html", ".json"}
         from openpyxl import Workbook
         wb = Workbook()
         for row in (["2theta", "Intensity"], *([30 + k / 50, 5 + k % 7] for k in range(60))):
@@ -2801,8 +3770,9 @@ def self_test():
         wb.save(Path(d) / "table.xlsx")
         assert len(load_file(Path(d) / "table.xlsx")[0].x) == 60
         assert QSslSocket.supportsSsl(), "no secure connection for the update check"
-        for name in ("GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "xview.ico", "xv_scattering.npz"):
+        for name in ("GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "xview.ico", "xv_scattering.npz", MANUAL, "assets/xview_logo.png"):
             assert (HERE / name).exists(), f"{name} is missing"
+        assert not start_screen().pixmap().isNull()
         if sys.stdout:                      # None in a windowed .exe
             print(f"{APP} {VERSION}: self test passed, {len(files)} files")
 
@@ -2816,13 +3786,16 @@ def main():
             Path("xview_selftest.log").write_text(traceback.format_exc(), encoding="utf-8")
             sys.exit(1)
         sys.exit(0)
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setStyle("Fusion")
     app.setPalette(light_palette())
     app.setStyleSheet(QSS)
     win = Main()
     win.show()
+    QTimer.singleShot(3000, win.look_for_update)              # after the window is ready, so that it never delays the start
+    if SPLASH is not None:
+        SPLASH.finish(win)
     if len(sys.argv) > 1:
         win.add_files(sys.argv[1:])
     sys.exit(app.exec())

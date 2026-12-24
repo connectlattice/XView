@@ -1,33 +1,60 @@
 # XView user guide
 
-Desktop program for X-ray diffraction (XRD), X-ray reflectivity (XRR) and rocking curves. It opens the files of many diffractometers and finds the type of each scan by itself.
+The same topics with pictures are in **Help → User manual (PDF)**.
+
+Desktop program for X-ray diffraction (XRD), X-ray reflectivity (XRR), rocking curves and phi scans. It opens the files of many diffractometers and finds the type of each scan by itself.
 
 ## Use
 
 1. **Open files…**, the **Import** menu (files, folder, recent files), or drop files or a folder on the window. All types can be mixed. A file with several scans gives one row per scan.
-2. **Check type and wavelength.** XView finds the type from the scan axis, the angle range and the file name. If it is wrong, choose the type under *Set type and wavelength* and click *Apply to selected*. A gray wavelength was not in the file; Cu Kα1 is assumed.
-3. **Look at the tabs:** Scan (the selected row with its fit), XRD, XRR and Rocking curve (all ticked rows of that type in one plot), and All.
-4. **Export…** Only ticked rows are saved.
+2. **Check type and wavelength.** XView finds the type from the scan axis, the angle range and the file name. If it is wrong, right-click the row and choose *Type*, or use *Settings → Type and wavelength*. A gray wavelength was not in the file; Cu Kα1 is assumed.
+3. **Look at the tabs:** Scan (the selected row with its fit), XRD, XRR, Rocking curve and Phi scan (all ticked rows of that type in one plot), and All.
+4. **Use the panel on the left.** It changes with the tab and holds what belongs to this type of scan. An orange line says which other settings are on.
+5. **Export…** Only ticked rows are saved.
 
 ## Plots
 
-- **Scale** and **x axis:** log or linear; 2θ or q; for rocking curves the angle or the distance from the center. XRR can also be shown as I × q⁴, which makes the fringes easier to see.
+- **Scale** and **x axis:** linear, log or square root; 2θ or q; for rocking curves the angle or the distance from the center. XRR can also be shown as I × q⁴, which makes the fringes easier to see.
 - **Normalize** divides every curve by its highest value.
-- **Offset** moves the curves apart: decades on a log scale, full heights on a linear one. The numbers of the y axis are hidden then, because they mean nothing for moved curves.
-- **Reference lines…** marks the peaks of known materials. Own lines are typed as `35.90 AlScN 002; 41.68 Al₂O₃ 006`, with 2θ for Cu Kα1.
-- **Double-click** in an XRD scan (tab *Scan*) adds a peak, or removes one that is already found. *Edit → Find peaks automatically again* undoes this.
-- **Axes…** sets range, increment and minor ticks. Click a color in the file list to change the color of one curve.
+- **Offset** moves the curves apart: decades on a log scale, full heights on the others. The numbers of the y axis are hidden then, because they mean nothing for moved curves.
+- **Peak labels** writes the position at every peak, in the *Scan* tab and in the XRD and phi scan tabs.
+- **Reference lines…** marks the peaks of known materials. A line is shown only if the scan has a peak within the distance that you set there. Make it larger for strained or alloyed films. Si, STO and BFO are listed by surface, so Si (100) and Si (111) stay apart. Own lines are typed as `34.42 ZnO 002; 42.91 MgO 200`, with 2θ for Cu Kα1. *Show all lines* draws them without a peak too.
+- **Double-click** in an XRD scan (tab *Scan*) adds a peak, or removes one that is already found. *Analysis → Find peaks automatically again* undoes this.
+- **Axes…** sets title, range, increment, and major and minor ticks (in, out or none) of both axes. In a title, `H_{2}O` gives a subscript and `cm^{-1}` a superscript. Click a color in the file list to change the color of one curve.
 
 XView remembers these settings for each type of scan.
+
+## Analysis
+
+- **Peaks and baseline:** *Peak sensitivity* says how clearly a peak must stand out from the noise. *High* finds weaker peaks, but it can take noise for a peak. Here you also subtract the background and read the area between two angles.
+- **Smoothing:** moving average, Savitzky–Golay or Gauss, for all scans of one type. The fits still use the measured points, unless you tick *Calculate with the smoothed data too*. Smoothing can make peaks wider, so mention it in a publication. Peaks are always searched in the measured points.
+
+## Rocking curve fit
+
+Open **Rocking curve fit…** (Ctrl+G).
+
+- **Function:** Gauss, Lorentz, pseudo-Voigt, Voigt, Pearson VII or asymmetric pseudo-Voigt, with one or two peaks and a constant or sloping background.
+- **Values:** type a value to keep it fixed, tick it to fit it again. Limits are typed as `0.5 – 2`. *Use for all ticked* gives the same fixed values and limits to all ticked rocking curves.
+- **Compare functions** fits all of them and ranks them. Every further value makes R² better, so the ranking uses the BIC, which counts the number of values. A difference below 6 means practically as good.
+- **Residual:** it should look like noise. A wave means that the function does not suit the peak.
+
+## Phi scans
+
+Open the phi scan of every layer, one file each. One layer on a substrate, or a single scan, works as well.
+
+- The tab **Phi scan** shows one panel per layer. The layer with the widest peaks comes first and the substrate last. Drag the names on the left to change the order, and double-click one to rename it, for example `Layer A (101)`.
+- **In-plane rotation** is the smallest angle between the peaks of two layers. It is right only if the scans were measured without turning the sample on the holder in between. Choose the layer to compare with under *Rotation compared with*.
+- XView uses the file name as the name of the layer. If the file holds 2θ and χ, it suggests the reflection.
 
 ## XRR layer model
 
 Select an XRR curve and click **Layer model…** (or press Ctrl+L).
 
-1. **Enter the layers** from the surface down to the substrate. *Add layer* puts a new one above the selected row. Choose a material or type its formula, for example `Al0.67Sc0.33N`. Sapphire (0006), Si (100) and Si (111) are first in the list of substrates.
+1. **Enter the layers** from the surface down to the substrate. *Add layer* puts a new one above the selected row. Choose a material or type its formula, for example `Mg0.2Zn0.8O`. Sapphire (0006), Si (100) and Si (111) are first in the list of substrates.
 2. **Check values and limits.** Ticked values are fitted between their limits. Give the thickness limits that are wide enough to include the real value. If you know the density, untick it.
 3. Click **Fit**. The curve is updated while XView searches. **Stop** keeps the best answer so far. **Refine** is fast and only improves values that are already close.
-4. **Look at the curve, not only at the numbers.** The yellow note gives the deviation of the fit (about 1 or less is good) and says if other values fit almost as well.
+4. **Try your own values.** Type thickness, density or roughness: the curve and the deviation follow at once. *Keep for comparison* keeps the present values, so you can put several models next to each other.
+5. **Look at the curve, not only at the numbers.** The yellow note gives the deviation of the fit (about 1 or less is good) and says if other values fit almost as well.
 
 - **2θ shift:** tick it if the critical angle of curve and model do not fit together although the substrate is right. Keep the density of the substrate fixed then, because it sets the scale.
 - **Beam wider than the sample:** at small angles a part of the beam misses the sample, so the intensity first rises with the angle.
@@ -36,16 +63,19 @@ Select an XRR curve and click **Layer model…** (or press Ctrl+L).
 - Start with few layers. Every layer adds three unknown values, and a good fit with many of them is not always the right one.
 - XRR cannot tell the orientation of a crystal. Si (100) and Si (111) give the same curve.
 - **Fit all ticked** fits all ticked XRR curves with the same layers and limits. *Save model…* and *Open model…* keep the layers for another day.
+- **Report…** makes a folder with a report (PDF and HTML), the drawing of the layers, fit, residual, density profile, and every curve as a text file.
 - **Export…** saves the layers of all models as `XRR_layer_models.csv`, and curve and density profile with the Origin data.
 
 ## Menus
 
 - **File:** export, remove from the list, exit
-- **Import:** files, a whole folder, recent files, demo data
-- **Edit:** copy the results table or the plot, legend text, colors, peaks
-- **View:** tabs (Ctrl+1 to Ctrl+5), axes, reset zoom, reference lines
-- **Tools:** calculator (2θ, d and q, lattice constant, crystallite size, thickness from fringes, density from the critical angle), file header, palettes, reset settings
-- **Help:** this guide, calculations, files, keyboard shortcuts, check for updates, report a problem, licenses, about
+- **Import:** files, a whole folder, recent files
+- **Edit:** copy the results table or the plot, legend text, colors
+- **View:** tabs (Ctrl+1 to Ctrl+6), axes, reset zoom, reference lines
+- **Analysis:** peaks and baseline, rocking curve fit, XRR layer model and report, smoothing
+- **Tools:** calculator (2θ, d and q, lattice constant, crystallite size, thickness from fringes, density from the critical angle), file header
+- **Settings:** type and wavelength, diffractometer (instrument width, Kα2, counts per second), palettes, reset
+- **Help:** manual, this guide, daily look for a new version (can be switched off), calculations, files, keyboard shortcuts, check for updates, report a problem, licenses, about
 
 ## Files
 
@@ -68,13 +98,15 @@ XView looks at the content of a file, not only at its name.
 
 ### XRD
 
-- **Peak search:** peaks that stand out from the noise by *Smallest peak*. Lower it to find weaker peaks. Look at very weak peaks with care: close to the limit, noise can look like a peak.
+- **Peak search:** peaks that stand out from the counting noise by 5 times its size (*Peak sensitivity: Normal*). Look at very weak peaks with care: close to the limit, noise can look like a peak.
+- If no good fit is possible, position and width are read off the curve, and a note says so.
 - **Fit:** pseudo-Voigt, Gauss or Lorentz on a straight background. Peaks that overlap are fitted together. With *Kα2 in the beam*, every peak gets a partner of half the height at the Kα2 angle.
 - **d** = λ / (2 sin θ).
 - **Crystallite size** = 0.9 λ / (β cos θ), the Scherrer equation, with the FWHM β in radians. If you enter the *Instrument width* b, β² = FWHM² − b². The size is a lower limit, because strain also makes peaks wider. Sizes above 300 nm are not shown.
 - **Subtract background:** the SNIP method.
 - **Align peak to:** adds one constant to 2θ so that the chosen peak sits at the given angle, for example a substrate peak. The change is written in the note.
-- **Reference lines** come from usual lattice constants of the unstrained materials.
+- **Reference lines** come from usual lattice constants of the unstrained materials. Every line belongs to one peak at most.
+- **Area between two angles** is the sum of the counts above a straight line, times the step.
 
 ### XRR
 
@@ -83,7 +115,7 @@ XView looks at the content of a file, not only at its name.
 - **Thickness:** the fringes are repeated evenly in √(q² − qc²), with a period of 2π / t. XView finds the strongest periods of I × q⁴ with a Fourier transform. If the fringe minima (red triangles) are as regular as those of a single film, thickness 1 is calculated from their spacing.
 - In a stack, some periods belong to the sum of neighboring layers, not to one layer.
 - **Thickness resolution** is 2π divided by the used range. Periods closer than this cannot be separated.
-- *XRR range* chooses another part of the curve.
+- *Thickness from 2θ* chooses another part of the curve.
 
 ### XRR layer model
 
@@ -97,12 +129,20 @@ XView looks at the content of a file, not only at its name.
 
 ### Rocking curves
 
-- The whole scan is fitted with a constant background, and all points count the same. This is an ordinary least-squares fit.
-- **Gauss fit** and the chosen shape are both given, each with its R² = 1 − Σ(y − fit)² / Σ(y − mean)².
+- The whole scan is fitted with a constant or sloping background, and all points count the same. This is an ordinary least-squares fit.
+- **Gauss fit** and the chosen function are both given, each with its R² = 1 − Σ(y − fit)² / Σ(y − mean)².
 - **FWHM (read off)** is measured at half height above a straight line between the ends of the scan, without a fit. If it differs clearly from the fit, the peak is not a single one.
 - **Lorentz part:** 0 % is a Gauss peak, 100 % a Lorentz peak.
 - **Two peaks** fits a narrow peak on a broad one and gives both widths.
-- φ and χ scans are treated in the same way.
+- **Voigt** is a Gauss peak blurred by a Lorentz peak. Its FWHM is calculated from the curve. **Pearson VII** goes from Lorentz (m = 1) to Gauss (large m).
+- **BIC** = n ln(sum of squares / n) + k ln n, with n points and k fitted values. The lowest one is best.
+- χ scans are treated in the same way.
+
+### Phi scans
+
+- Peaks are searched on the full circle, so one at 0° is not cut in two. Every peak is fitted with the counting statistics of the scan.
+- **In-plane rotation:** the mean position of the peaks of each layer within one period, and the difference of two layers.
+- Peaks narrower than 1.5 steps get no FWHM, only a limit.
 
 ## Notes in the Status column
 

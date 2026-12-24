@@ -2,8 +2,8 @@
 # Makes dist/XView.exe (one portable file) and dist/XView_app (a folder for the installer; starts faster).
 from PyInstaller.utils.hooks import collect_data_files
 
-data = [(f, ".") for f in ("xview.ico", "GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "xv_scattering.npz")]
-a = Analysis(["app.py"], datas=data + [("demo", "demo")] + collect_data_files("pptx"),
+data = [(f, ".") for f in ("xview.ico", "GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "xv_scattering.npz", "XView_Manual.pdf")] + [("assets/xview_logo.png", "assets")]
+a = Analysis(["app.py"], datas=data + collect_data_files("pptx"),
              hiddenimports=["matplotlib.backends.backend_pdf", "matplotlib.backends.backend_svg"],   # loaded by name
              excludes=["tkinter", "PySide6.QtQml", "PySide6.QtQuick"])
 pyz = PYZ(a.pure)

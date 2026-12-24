@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field as _field
+from dataclasses import dataclass, field as _field, replace as _replace
 
 import matplotlib
 import numpy as np
@@ -12,13 +12,13 @@ from matplotlib import font_manager
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
 from matplotlib.textpath import TextPath
-from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator, MultipleLocator, NullFormatter
+from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator, MultipleLocator, NullFormatter, NullLocator
 
 from xv_colors import PALETTES, curve_colors
 from xv_core import angle_of, q_of
 from xv_model import density_profile
 
-BLUE, RED, INK, GRAY = "#1F5FA8", "#C4401F", "#1E2329", "#7A828D"
+BLUE, RED, INK, GRAY, PALE = "#1F5FA8", "#C4401F", "#1E2329", "#7A828D", "#B9C2CC"
 
 _installed = {f.name for f in font_manager.fontManager.ttflist}
 matplotlib.rcParams["font.family"] = "sans-serif"
@@ -36,7 +36,14 @@ class Axis:
     lo: float | None = None
     hi: float | None = None
     step: float | None = None
-    minor: int = 0             # minor ticks between two major ticks
+    minor: int | None = None   # minor ticks between two major ticks
+    title: str = ""            # own text of the axis, "" = automatic
+    major_dir: str = ""        # "in", "out", "none"; "" = automatic (in)
+    minor_dir: str = ""
+
+    def look(self):
+        """Without the range: the part that is worth keeping for the next time"""
+        return Axis(None, None, None, self.minor, self.title, self.major_dir, self.minor_dir)
 
 
 @dataclass
@@ -59,6 +66,10 @@ class Style:
         return self.width_mm / 25.4, self.height_mm / 25.4
 
 
+def replace_size(st, width_mm, height_mm):
+    return _replace(st, width_mm=width_mm, height_mm=height_mm)
+
+
 SCREEN = Style(label_pt=12, tick_pt=10, frame_lw=1.2, line_lw=1.3)
 SCREEN_SMALL = Style(label_pt=9, tick_pt=8, frame_lw=1.0, line_lw=1.0)
 
@@ -66,24 +77,26 @@ SCREEN_SMALL = Style(label_pt=9, tick_pt=8, frame_lw=1.0, line_lw=1.0)
 @dataclass
 class View:
     """What to show for one kind of data."""
-    scale: str = "log"         # "log", "lin", "q4" (XRR: intensity times q⁴)
+    scale: str = "log"         # "log", "lin", "sqrt", "q4" (XRR: intensity times q⁴)
     x: str = "angle"           # "angle", "q", "center" (rocking curves: distance from the center)
     norm: bool = True          # comparisons: every curve has height 1
     offset: float = 0          # comparisons: decades (log) or heights (linear) between the curves
     fit: bool = True
-    labels: bool = True        # single scans: 2θ at every peak
+    labels: bool = True        # single scans: position at every peak
+    tags: bool = False         # comparisons: position at every peak of every curve
+    all_refs: bool = False     # reference lines also where the scan has no peak
     refs: tuple = ()           # [(text, d in Å), ...]
 
 
 AXIS = {"2T": "2θ (°)", "OM": "ω (°)", "PHI": "φ (°)", "CHI": "χ (°)"}
-KIND = {"XRD": "xrd", "XRR": "xrr", "RC": "rc"}
+KIND = {"XRD": "xrd", "XRR": "xrr", "RC": "rc", "PHI": "phi"}
 
 
 # --------------------------------------------------------------------------
 # From results to plotted numbers
 # --------------------------------------------------------------------------
 def shown_x(r, view, x):
-    if view.x == "q" and r.kind != "RC":
+    if view.x == "q" and r.kind in ("XRD", "XRR"):
         return q_of(x, r.lam)
     if view.x == "center" and r.kind == "RC":
         c = r.params["center"]
@@ -93,9 +106,14 @@ def shown_x(r, view, x):
 
 def to_angle(r, view, x):
     """The angle of a place in the plot."""
-    if view.x == "q" and r.kind != "RC":
+    if view.x == "q" and r.kind in ("XRD", "XRR"):
         return 2 * np.degrees(np.arcsin(np.clip(x * r.lam / (4 * np.pi), -1, 1)))
     return x
+
+
+def curve_of(r):
+    """The intensity that is drawn as the curve: smoothed, if smoothing is on"""
+    return r.y if r.smooth is None else r.smooth
 
 
 def times_q4(r, x, y):
@@ -107,22 +125,43 @@ def times_q4(r, x, y):
 
 def factor(r, view, i=0, compare=False):
     """(times, plus): how the intensity of curve number i is moved in a comparison"""
-    y = times_q4(r, r.x, r.y) if view.scale == "q4" and r.kind == "XRR" else r.y
+    y = curve_of(r)
+    y = times_q4(r, r.x, y) if view.scale == "q4" and r.kind == "XRR" else y
     top = float(y.max()) if len(y) and y.max() > 0 else 1.0
     k = 1 / top if compare and view.norm else 1.0
     if not compare or not view.offset:
         return k, 0.0
+    if view.scale == "sqrt":                     # the distance is counted in the drawn height, see shown_y
+        return k, view.offset * i * np.sqrt(top * k)
     return (k, view.offset * i * top * k) if view.scale == "lin" else (k * 10 ** (view.offset * i), 0.0)
 
 
 def shown_y(r, view, x, y, move=(1.0, 0.0)):
     if view.scale == "q4" and r.kind == "XRR":
         y = times_q4(r, x, y)
+    if view.scale == "sqrt":
+        y = np.asarray(y, float) * move[0]
+        return (root(y) + move[1]) ** 2 if move[1] else y
     y = np.asarray(y, float) * move[0] + move[1]
     if view.scale != "lin":                      # zero counts sit just below the smallest value
-        up = y[y > 0]
-        y = np.maximum(y, up.min() / 2 if len(up) else 1e-12)
+        low = r.y * move[0] if r.smooth is not None else y
+        low = low[low > 0].min() / (2 if r.smooth is None else 10) if (low > 0).any() else 1e-12
+        y = np.maximum(y, low if view.scale == "log" and r.smooth is not None else y[y > 0].min() / 2 if (y > 0).any() else 1e-12)
     return y
+
+
+def root(y):
+    y = np.asarray(y, float)
+    return np.sign(y) * np.sqrt(np.abs(y))
+
+
+def stretch(ax, room, below=0.0):
+    """More empty height above (and below) the curves: shares of the new height, right for every scale"""
+    t = ax.yaxis.get_transform()
+    lo, hi = t.transform(np.array(ax.get_ylim(), float))
+    full = (hi - lo) / max(1 - room - below, 0.05)
+    lo, hi = lo - below * full, lo - below * full + full
+    ax.set_ylim(*t.inverted().transform(np.array([lo, hi])))
 
 
 def y_label(results, view, compare):
@@ -136,15 +175,16 @@ def y_label(results, view, compare):
 
 def x_label(results, view):
     r = results[0]
-    if view.x == "q" and r.kind != "RC":
+    if view.x == "q" and r.kind in ("XRD", "XRR"):
         return "q (Å$^{-1}$)"
     text = AXIS.get(r.axis, "Angle (°)") if len({x.axis for x in results}) == 1 else "Angle (°)"
     return "Δ" + text if view.x == "center" and r.kind == "RC" and text != "Angle (°)" else text
 
 
 def plain(text):
-    """Subscripts as math text, because not every font has the small digits"""
-    return re.sub(r"[₀-₉]+", lambda m: "$_{" + "".join(str(ord(c) - 0x2080) for c in m[0]) + "}$", text)
+    """Subscripts as math text, because not every font has the small digits. Typed text: H_{2}O and cm^{-1} work too"""
+    text = re.sub(r"(?<!\\)([_^])\{([^{}$]+)\}", r"$\1{\2}$", text) if "$" not in text else text
+    return re.sub(r"[₀-₉]+(?:\.[₀-₉]+)?", lambda m: "$_{" + "".join("." if c == "." else str(ord(c) - 0x2080) for c in m[0]) + "}$", text)
 
 
 # --------------------------------------------------------------------------
@@ -156,27 +196,38 @@ def _finish(ax, st, kind, view, results, compare=False):
     hi = ax.dataLim.intervalx[1]
     hide = compare and view.offset > 0                       # the numbers mean nothing for moved curves
     ax.set_xlim(lo, hi)
-    log = view.scale != "lin"
+    log = view.scale not in ("lin", "sqrt")
     if log:
         ax.set_yscale("log")
+    elif view.scale == "sqrt":
+        ax.set_yscale("function", functions=(root, lambda v: np.sign(v) * np.asarray(v, float) ** 2))
     _dress(ax, st, x_label(results, view), y_label(results, view, compare), nx=n, ny=n)
     ys = [np.asarray(l.get_ydata(), float) for l in ax.get_lines() if l.get_gid() == "data"]
     top, low = max(y.max() for y in ys), min(y.min() for y in ys)
     if log:
         ax.yaxis.set_major_locator(LogLocator(numticks=n + 1))
         ax.yaxis.set_minor_formatter(NullFormatter())
-        ax.tick_params(axis="y", which="minor", direction="in", width=st.frame_lw * 0.5, length=max(2, st.tick_pt * 0.2))
+        _minor(ax, "y", st)
         low = max(low, top * 1e-12)
         ax.set_ylim(low / 1.5, top * (top / low) ** 0.05 * 1.3)
     else:
-        ax.set_ylim(min(low, 0) - 0.03 * (top - low), top + 0.08 * (top - low))
+        ax.set_ylim(min(low, 0), top)
+        stretch(ax, 0.07, 0.03)
     if hide:
         ax.tick_params(axis="y", which="both", labelleft=False)
         if not log:
             ax.set_yticks([])
-    tail = {"q": "q", "center": "d"}.get(view.x, "a")
-    _apply(ax, "x", f"{KIND[kind]}_{tail}", "Å⁻¹" if tail == "q" and kind != "RC" else "°", st)
+    if kind == "PHI" and hi - lo > 200:
+        ax.xaxis.set_major_locator(MultipleLocator(60 if hi - lo > 300 else 30))
+        ax.xaxis.set_minor_locator(AutoMinorLocator(2))
+        _minor(ax, "x", st)
+    tail = {"q": "q", "center": "d"}.get(view.x, "a") if kind != "PHI" else "a"
+    _apply(ax, "x", f"{KIND[kind]}_{tail}", "Å⁻¹" if tail == "q" else "°", st)
     _apply(ax, "y", f"{KIND[kind]}_{view.scale}", "", st)
+
+
+def _minor(ax, which, st, direction="in"):
+    ax.tick_params(axis=which, which="minor", direction=direction, width=st.frame_lw * 0.55, length=max(2, st.tick_pt * 0.2), color=INK)
 
 
 def _headroom(ax, st, part):
@@ -184,8 +235,7 @@ def _headroom(ax, st, part):
     a = st.axes.get(ax.fv_axes["y"][0])
     if a and a.hi is not None:
         return
-    lo, hi = ax.get_ylim()
-    ax.set_ylim(lo, lo * (hi / lo) ** (1 / (1 - part)) if ax.get_yscale() == "log" else lo + (hi - lo) / (1 - part))
+    stretch(ax, part)
 
 
 def _to_axes(ax, x, y):
@@ -197,34 +247,53 @@ def _label_room(st, h_pt):
     return min(0.35, (_text_width("88.88", max(6.0, st.tick_pt * 0.8)) + 6) / h_pt)
 
 
-def _peak_labels(ax, r, view, st, w_pt, h_pt):
-    """2θ above every peak. Labels that would touch a higher one are left out."""
-    fs = max(6.0, st.tick_pt * 0.8)
+def _peak_labels(ax, r, view, st, w_pt, h_pt, move=None, color=INK, used=None):
+    """Position above every peak. Labels that would touch a higher one are left out."""
+    fs = max(6.0, st.tick_pt * (0.8 if used is None else 0.7))
     if not hasattr(ax, "xv_top"):
         _headroom(ax, st, _label_room(st, h_pt))
-    used = []
-    k = factor(r, view)
+    own = used is None
+    used, k = [] if own else used, move or factor(r, view)
+    y_all = shown_y(r, view, r.x, curve_of(r), k)
+    tall = (_text_width("88.88", fs) + 5) / h_pt
     for p in sorted(r.peaks, key=lambda p: -p.height):
         x = float(shown_x(r, view, np.array([p.x]))[0])
         near = np.abs(r.x - p.x) <= max(p.fwhm / 2, 2 * np.median(np.diff(r.x)))
-        y = shown_y(r, view, r.x, r.y, k)[near]
+        y = y_all[near]
         if not len(y):
             continue
         u, v = _to_axes(ax, x, y.max())
-        if not 0 <= u <= 1 or any(abs(u - o) * w_pt < fs * 1.15 for o in used):
+        v = min(float(v), 1.0)
+        side = fs * 1.2 / w_pt
+        for n in (0,) if own else (0, -1, 1, -2, 2):                     # in comparisons a label may move a little to the side
+            at = u + n * side
+            if 0 <= at <= 1 and not any(abs(at - o) * w_pt < fs * 1.15 and (own or v < b + tall and b < v + tall) for o, b in used):
+                break
+        else:
             continue
-        used.append(u)
-        ax.annotate(f"{p.x:.2f}", (u, min(v, 1)), xycoords="axes fraction", xytext=(0, 3), textcoords="offset points", rotation=90,
-                    ha="center", va="bottom", fontsize=fs, color=INK, annotation_clip=False,
-                    bbox=dict(facecolor="white", edgecolor="none", pad=0.3))
+        u = at
+        used.append((u, v))
+        there = ax.transData.inverted().transform(ax.transAxes.transform((min(max(u, 0.001), 0.999), min(v, 0.999))))
+        ax.annotate(f"{p.x:.1f}" if r.kind == "PHI" else f"{p.x:.2f}", there, xycoords="data", xytext=(0, 3), textcoords="offset points",
+                    rotation=90, ha="center", va="bottom", fontsize=fs, color=color, annotation_clip=True, zorder=20,
+                    bbox=dict(facecolor="white", edgecolor="none", pad=0.3, alpha=1 if own else 0.7))
 
 
-def _reference(ax, r, view, st, w_pt, h_pt, more=0.0):
+def lines_of(results, view):
+    """The reference lines to draw: those with a peak in one of the scans, or all of them"""
+    if view.all_refs:
+        return list(view.refs)
+    found = {line for r in results for line in r.lines}
+    return [line for line in view.refs if line in found]
+
+
+def _reference(ax, results, view, st, w_pt, h_pt, more=0.0):
     """Dashed lines with their names at the top. more: extra room for the labels of the peaks"""
+    r = results[0]
     fs = max(5.5, st.tick_pt * 0.65)
     lo, hi = ax.get_xlim()
     found = []
-    for text, d in view.refs:
+    for text, d in lines_of(results, view):
         a = angle_of(d, r.lam)
         if a == a:
             x = float(shown_x(r, view, np.array([a]))[0])
@@ -240,8 +309,8 @@ def _reference(ax, r, view, st, w_pt, h_pt, more=0.0):
         ax.axvline(x, color=GRAY, lw=st.line_lw * 0.6, ls=(0, (4, 3)), zorder=0, gid="ref")
         u = (x - lo) / (hi - lo)
         side = -1 if (u - last) * w_pt > 2 * fs or last < 0 else 1             # two close lines: one text on each side
-        ax.text(u + side * 0.6 * fs / w_pt, 1 - 4 / h_pt, text, transform=ax.transAxes, rotation=90, ha="center", va="top",
-                fontsize=fs, color=GRAY)
+        ax.annotate(text, (x, 0.999), xycoords=ax.get_xaxis_transform(), xytext=(side * 0.6 * fs, -4), textcoords="offset points", rotation=90,
+                    ha="center", va="top", fontsize=fs, color=GRAY, annotation_clip=True)          # moves along when the plot is zoomed
         last = u
 
 
@@ -254,8 +323,10 @@ def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
         draw_depth(ax, r.model, st, size)
         return
     w_pt, h_pt = size or (400, 300)
-    x, y = shown_x(r, view, r.x), shown_y(r, view, r.x, r.y)
+    x, y = shown_x(r, view, r.x), shown_y(r, view, r.x, curve_of(r))
     dots = r.kind == "RC" and view.fit
+    if r.smooth is not None:                       # the measured points stay visible
+        ax.plot(x, shown_y(r, view, r.x, r.y), color=PALE, lw=st.line_lw * 0.7, gid="raw", zorder=1)
     ax.plot(x, y, color=st.data_color, gid="data", zorder=2,
             **(dict(ls="", marker="o", ms=max(1.2, st.line_lw * 1.6), mew=0) if dots else dict(lw=st.line_lw)))
     text = ""
@@ -271,10 +342,10 @@ def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
         elif r.peaks:
             text = "\n".join(f"FWHM = {p.fwhm:.4f}°\n{p.fwhm * 3600:.1f} arcsec" if len(r.peaks) == 1 else f"FWHM {i} = {p.fwhm:.4f}°"
                              for i, p in enumerate(r.peaks, 1)) + f"\nR² = {r.params['r2']:.4f}"
-    elif view.fit and r.kind == "XRD":
+    elif view.fit and r.kind in ("XRD", "PHI"):
         for a, b in r.fits:
             b = shown_y(r, view, a, b)
-            ok = (b >= y.min()) & np.any([np.abs(a - p.x) < 2.5 * p.fwhm for p in r.peaks], axis=0)
+            ok = (b >= y.min()) & (r.kind == "PHI") | (b >= y.min()) & np.any([np.abs(a - p.x) < 2.5 * p.fwhm for p in r.peaks], axis=0)
             ax.plot(shown_x(r, view, a[ok]), b[ok], color=st.fit_color, lw=st.line_lw * 0.8, zorder=3)
     _finish(ax, st, r.kind, view, [r])
     if view.fit and r.kind == "XRR":
@@ -282,7 +353,7 @@ def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
         if tc == tc:
             u = float(shown_x(r, view, np.array([tc]))[0])
             ax.axvline(u, color=GRAY, lw=st.line_lw * 0.6, ls=(0, (4, 3)), zorder=0, gid="ref")
-            ax.text(u, 0.02, " 2θ$_c$", transform=ax.get_xaxis_transform(), fontsize=st.tick_pt * 0.85, color=GRAY, va="bottom")
+            ax.text(u, 0.02, " 2θ$_c$", transform=ax.get_xaxis_transform(), fontsize=st.tick_pt * 0.85, color=GRAY, va="bottom", clip_on=True)
         if r.model:
             for a, b in r.fits:
                 ax.plot(shown_x(r, view, a), shown_y(r, view, a, b), color=st.fit_color, lw=st.line_lw * 0.8, zorder=4)
@@ -296,10 +367,10 @@ def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
             text = "\n".join(f"{plain(pretty(v.material))}: {v.thickness.value:.1f} nm" for v in r.model.layers[:-1])
         elif r.thickness:
             text = "\n".join(f"t{i if len(r.thickness) > 1 else ''} = {t:.1f} nm" for i, t in enumerate(r.thickness, 1))
-    if r.kind == "XRD":
+    if r.kind in ("XRD", "PHI"):
         labels = view.labels and bool(r.peaks)
-        if view.refs:
-            _reference(ax, r, view, st, w_pt, h_pt, _label_room(st, h_pt) if labels else 0)
+        if lines_of([r], view):
+            _reference(ax, [r], view, st, w_pt, h_pt, _label_room(st, h_pt) if labels else 0)
         if labels:
             _peak_labels(ax, r, view, st, w_pt, h_pt)
     if text:
@@ -325,11 +396,16 @@ def draw_compare(ax, items, st: Style, view: View, looks=None, size=None):
     looks = looks or curve_colors(PALETTES["Default"], len(items))
     results = [r for _, r in items]
     for i, ((label, r), (color, ls)) in enumerate(zip(items, looks)):
-        ax.plot(shown_x(r, view, r.x), shown_y(r, view, r.x, r.y, factor(r, view, i, True)), color=color, ls=ls, lw=st.line_lw, label=label,
+        ax.plot(shown_x(r, view, r.x), shown_y(r, view, r.x, curve_of(r), factor(r, view, i, True)), color=color, ls=ls, lw=st.line_lw, label=label,
                 gid="data", zorder=3 + len(items) - i)
     _finish(ax, st, results[0].kind, view, results, True)
-    if results[0].kind == "XRD" and view.refs:
-        _reference(ax, results[0], view, st, *(size or (400, 300)))
+    tags = view.tags and results[0].kind == "XRD" and any(r.peaks for r in results)
+    if results[0].kind == "XRD" and lines_of(results, view):
+        _reference(ax, results, view, st, *(size or (400, 300)), more=_label_room(st, (size or (400, 300))[1]) if tags else 0)
+    if tags:
+        used = []
+        for i, (r, (color, _)) in reversed(list(enumerate(zip(results, looks)))):
+            _peak_labels(ax, r, view, st, *(size or (400, 300)), move=factor(r, view, i, True), color=color, used=used)
 
 
 def draw_spectrum(ax, items, st: Style, looks=None):
@@ -385,6 +461,144 @@ def draw_depth(ax, model, st: Style, size=None):
         top = end
     _apply(ax, "x", "depth_x", "nm", st)
     _apply(ax, "y", "depth_y", "g/cm³", st)
+
+
+def draw_phi(axes, items, st: Style, view: View, looks=None, size=None):
+    """Phi scans of several layers, one panel each, the first one on top. axes: one per item; they share the x axis"""
+    looks = looks or curve_colors(PALETTES["Default"], len(items))
+    w_pt, h_pt = size or (400, 300 / len(items))
+    lo, hi = min(r.x[0] for _, r in items), max(r.x[-1] for _, r in items)
+    for i, (ax, (name, r), (color, ls)) in enumerate(zip(axes, items, looks)):
+        y = shown_y(r, view, r.x, curve_of(r))
+        ax.plot(r.x, y, color=color, ls=ls, lw=st.line_lw, gid="data", zorder=3)
+        _finish(ax, st, "PHI", view, [r])
+        top, low, log = y.max(), y.min(), ax.get_yscale() == "log"
+        fs = max(6.0, st.tick_pt * 0.95)
+        room = fs * 1.5 / h_pt + (_label_room(st, h_pt) if view.tags else 0)
+        ax.set_ylim(min(low, 0) if not log else low, top)
+        stretch(ax, min(0.7, room), 0.03)
+        if st.axes.get("phi_a") is None or st.axes["phi_a"].lo is None and st.axes["phi_a"].hi is None:
+            ax.set_xlim(lo, hi)
+        ax.tick_params(axis="y", which="both", left=False, labelleft=False)
+        ax.fv_axes = {"x": ax.fv_axes["x"], "y": ("phi_y", "")}
+        if i < len(items) - 1:
+            ax.tick_params(axis="x", which="both", length=0, labelbottom=False)
+            ax.set_xlabel("")
+            ax.xv_titles = {}
+        ax.xv_titles = {**ax.xv_titles, "y": "Intensity (a.u.)"}
+        ax.set_ylabel("")
+        if view.tags and r.peaks:
+            ax.xv_top = 0.0
+            _peak_labels(ax, r, view, st, w_pt, h_pt)
+            del ax.xv_top
+        text = plain(name)
+        while fs > 5 and _text_width(text, fs) > 0.96 * w_pt:
+            fs -= 0.5
+        ax.text(0.02, 1 - 4 / h_pt, text, transform=ax.transAxes, fontsize=fs, color=INK, va="top", ha="left", zorder=30)
+    a = st.axes.get("phi_y")
+    return plain(a.title) if a and a.title else "Intensity (a.u.)"
+
+
+def phi_figure(items, st: Style, view: View, looks=None, fig=None) -> Figure:
+    """Stacked phi scans. Without fig: a figure of the exact size of the style"""
+    fig = fig or Figure(figsize=st.size_in)
+    w, h = (v * 72 for v in fig.get_size_inches())
+    n = len(items)
+    left = (st.label_pt * 1.35 + 6 + st.frame_lw) / w
+    a = st.axes.get("phi_a")
+    out = max(3, st.tick_pt * 0.35) if a and "out" in (a.major_dir, a.minor_dir) else 0
+    bottom, top = (st.label_pt * 1.4 + st.tick_pt * 1.4 + 2 + out) / h, (st.frame_lw + 4) / h
+    right = st.tick_pt * 1.05 / w
+    each = (1 - bottom - top) / n
+    axes = []
+    for i in range(n):
+        axes.append(fig.add_axes([left, bottom + each * (n - 1 - i), 1 - left - right, each], sharex=axes[0] if axes else None))
+    text = draw_phi(axes, items, st, view, looks, ((1 - left - right) * w, each * h))
+    long = _text_width(text, st.label_pt) / h
+    size = st.label_pt * min(1, 0.96 / long)
+    half = min(long, 0.96) / 2
+    fig.text((st.label_pt * 0.75 + 2) / w, min(max((1 + bottom - top) / 2, half + 0.01), 0.99 - half), text, rotation=90, ha="center", va="center",
+             fontsize=size, color=INK)
+    return fig
+
+
+def value_text(v, err):
+    """12.34(5): the number in brackets is the uncertainty of the last digits"""
+    if err != err or err <= 0:
+        return f"{v:.4g}"
+    digits = max(0, min(6, int(np.ceil(-np.log10(err)) + (0 if err * 10 ** np.ceil(-np.log10(err)) >= 1.95 else 1))))
+    return f"{v:.{digits}f}({err * 10 ** digits:.0f})"
+
+
+def layers_figure(model, width_mm=120, height_mm=95) -> Figure:
+    """Drawing of the layer stack with all values. Thicknesses are not to scale."""
+    fig = Figure(figsize=(width_mm / 25.4, height_mm / 25.4))
+    ax = fig.add_axes([0.02, 0.02, 0.96, 0.96])
+    n = len(model.layers)
+    t = np.sqrt([max(v.thickness.value, 0.1) for v in model.layers[:-1]] or [1])
+    tall = np.r_[0.75 + 0.9 * t / t.max(), 1.25][-n:] if n > 1 else np.array([1.25])
+    x1, dx, dy = 7.6, 1.6, 0.8
+    y = 0.0
+    from matplotlib.colors import to_rgb
+    for i, (layer, h) in enumerate(zip(model.layers, tall)):
+        last = i == n - 1
+        c = np.array(to_rgb("#D5DAE0" if last else LAYER_COLORS[i % len(LAYER_COLORS)]))
+        if i == 0:
+            ax.fill([0, x1, x1 + dx, dx], [y, y, y + dy, y + dy], color=np.minimum(1, c * 1.04), ec=INK, lw=0.8)
+        ax.fill([0, x1, x1, 0], [y, y, y - h, y - h], color=c, ec=INK, lw=0.8)
+        ax.fill([x1, x1 + dx, x1 + dx, x1], [y, y + dy, y + dy - h, y - h], color=c * 0.86, ec=INK, lw=0.8)
+        rho, rough = value_text(layer.density.value, layer.density.err), value_text(layer.roughness.value, layer.roughness.err)
+        first = f"{plain(pretty(layer.material))}" + (" (substrate)" if last else f":  {value_text(layer.thickness.value, layer.thickness.err)} nm")
+        ax.text(0.2, y - h / 2 + 0.15, first, fontsize=10, color=INK, va="center", weight="bold")
+        ax.text(0.2, y - h / 2 - 0.2, f"density {rho} g/cm³,  roughness {rough} nm", fontsize=8, color=INK, va="center")
+        y -= h
+    ax.set_xlim(-0.05, x1 + dx + 0.05)
+    ax.set_ylim(y - 0.05, dy + 0.05)
+    ax.set_axis_off()
+    return fig
+
+
+def fit_figure(r, st: Style) -> Figure:
+    """Reflectivity with the fitted model on top, the residual below"""
+    fig = Figure(figsize=st.size_in)
+    w, h = (v * 72 for v in st.size_in)
+    left, bottom = (st.label_pt * 1.3 + st.tick_pt * 2.4 + 6) / w, (st.label_pt * 1.4 + st.tick_pt * 1.4 + 2) / h
+    wide, top = 1 - left - st.tick_pt * 0.9 / w, 1 - (st.frame_lw + 2) / h
+    part = 0.26 * (top - bottom)
+    a = fig.add_axes([left, bottom + part, wide, top - bottom - part])
+    b = fig.add_axes([left, bottom, wide, part])
+    view = View(fit=False)
+    y, model = shown_y(r, view, r.x, r.y), r.fits[0][1]
+    a.plot(r.x, y, color=st.data_color, lw=st.line_lw * 0.8, label="Measured", gid="data")
+    a.plot(r.x, shown_y(r, view, r.x, model), color=st.fit_color, lw=st.line_lw * 0.8, label="Model", gid="data")
+    _finish(a, st, "XRR", view, [r])
+    a.tick_params(labelbottom=False)
+    a.set_xlabel("")
+    rest = residual(r)
+    b.plot(r.x, rest, color=GRAY, lw=st.line_lw * 0.6, gid="data")
+    b.axhline(0, color=INK, lw=st.line_lw * 0.5)
+    _dress(b, st, x_label([r], view), "Δ log", nx=6, ny=3)
+    m = r.model
+    for ax in (a, b):
+        ax.set_xlim(r.x[0], r.x[-1])
+        for p, q in ((r.x[0], m.r_min), (m.r_max or r.x[-1], r.x[-1])):                   # not used in the fit
+            if q > p:
+                ax.axvspan(p, q, color=GRAY, alpha=0.13, lw=0, zorder=0)
+    inside = rest[(r.x >= m.r_min) & (r.x <= (m.r_max or r.x[-1]))]
+    lim = max(0.1, float(np.percentile(np.abs(inside), 99)) * 1.2) if len(inside) else 1
+    b.set_ylim(-lim, lim)
+    b.yaxis.label.set_fontsize(st.label_pt * 0.85)
+    for ax, mid in ((a, None), (b, None)):
+        ax.yaxis.set_label_coords(-(st.tick_pt * 2.4 + 4) / (wide * w), 0.5)
+    legend_inside([a], wide * w, (top - bottom - part) * h, st)
+    return fig
+
+
+def residual(r):
+    """log10(measured) - log10(model); a point without counts is taken as half a count"""
+    y, up = np.asarray(r.y, float), r.y[r.y > 0]
+    low = float(up.min()) / 2 if len(up) else 1e-12
+    return np.log10(np.maximum(y, low)) - np.log10(np.maximum(r.fits[0][1], low))
 
 
 # --------------------------------------------------------------------------
@@ -456,7 +670,8 @@ def _dress(ax, st: Style, xlabel, ylabel, ycolor=INK, nx=5, ny=5):
 
 def _apply(ax, which, name, unit, st: Style):
     """Range, increment and minor ticks chosen by the user."""
-    # remembered, so the axis window can show and read the current range
+    # remembered, so the axis window can show and read the current range and text
+    ax.xv_titles = {**getattr(ax, "xv_titles", {}), which: ax.get_xlabel() if which == "x" else ax.get_ylabel()}
     ax.fv_axes = {**getattr(ax, "fv_axes", {}), which: (name, unit)}
     a = st.axes.get(name)
     if not a:
@@ -469,15 +684,22 @@ def _apply(ax, which, name, unit, st: Style):
     if lo < hi and not (log and lo <= 0):
         put(lo, hi)
     axis = ax.xaxis if which == "x" else ax.yaxis
-    if log:
-        return
+    if a.title:
+        (ax.set_xlabel if which == "x" else ax.set_ylabel)(plain(a.title))
     lo, hi = get()
-    if a.step and (hi - lo) / (a.step) <= 100:
+    if not log and a.step and (hi - lo) / a.step <= 100:
         axis.set_major_locator(MultipleLocator(a.step))
-    if a.minor:
-        axis.set_minor_locator(AutoMinorLocator(a.minor + 1))
-        ax.tick_params(axis=which, which="minor", direction="in", width=st.frame_lw * 0.6,
-                       length=max(2, st.tick_pt * 0.2), color=INK)
+    if not log and a.minor is not None:
+        axis.set_minor_locator(AutoMinorLocator(a.minor + 1) if a.minor else NullLocator())
+        _minor(ax, which, st)
+    if a.major_dir:
+        ax.tick_params(axis=which, which="major", **({"length": 0} if a.major_dir == "none" else {"direction": a.major_dir}))
+    if a.minor_dir:
+        if a.minor_dir != "none" and not log and isinstance(axis.get_minor_locator(), NullLocator) and a.minor is None:
+            axis.set_minor_locator(AutoMinorLocator(2))             # asking for minor ticks turns them on
+        _minor(ax, which, st, "in" if a.minor_dir == "none" else a.minor_dir)
+        if a.minor_dir == "none":
+            ax.tick_params(axis=which, which="minor", length=0)
 
 
 def _text_width(text, size):
@@ -568,11 +790,7 @@ def legend_inside(axes, w_pt, h_pt, st: Style):
         w, h = size(fs, cols)
         room = min(0.6, h + 2.2 * my)
         for ax in axes:                                  # same factor for both, so the zeros stay level
-            lo, hi = ax.get_ylim()
-            if ax.get_yscale() == "log":
-                ax.set_ylim(lo, lo * (hi / lo) ** (0.95 / (1 - room)))
-            else:
-                ax.set_ylim(lo, lo + (hi - lo) * 0.95 / (1 - room))     # the curves end at 95 %
+            stretch(ax, 1 - (1 - room) / 0.95)                              # the curves end at 95 %
         spot = mx, 1 - h - my
     leg = axes[-1].legend(handles, labels, loc="lower left", bbox_to_anchor=spot, fontsize=fs, ncols=cols,
                           borderaxespad=0, borderpad=0.2, labelspacing=0.22, handlelength=1.5, handletextpad=0.5,
@@ -594,13 +812,20 @@ def _tick_chars(ax):
     return max((3.2 if "$" in t else len(t) for t in texts), default=3)      # "$" = power of ten
 
 
+def _outward(ax, which):
+    """Length of the ticks that point away from the plot, in points"""
+    axis = ax.xaxis if which == "x" else ax.yaxis
+    return max((t.get("length", 0) for t in (axis.get_tick_params("major"), axis.get_tick_params("minor")) if t.get("direction") == "out"), default=0)
+
+
 def _place(axes, w_pt, h_pt, st: Style, top_pt=0.0):
     """Margins worked out from the text size, so panels line up and nothing is cut off."""
     def side(ax):
         return (st.label_pt * 1.3 + st.tick_pt * (0.56 * _tick_chars(ax) + 0.5) + 6) / w_pt
-    left = side(axes[0])
+    out = {w: _outward(axes[0], w) for w in "xy"}
+    left = side(axes[0]) + out["y"] / w_pt
     right = side(axes[1]) if len(axes) > 1 else (st.tick_pt * 0.9) / w_pt
-    bottom = (st.label_pt * 1.4 + st.tick_pt * 1.4 + 2) / h_pt
+    bottom = (st.label_pt * 1.4 + st.tick_pt * 1.4 + 2 + out["x"]) / h_pt
     top = (top_pt + st.frame_lw + 2) / h_pt
     for a in axes:
         a.set_position([left, bottom, max(0.05, 1 - left - right), max(0.05, 1 - bottom - top)])
@@ -610,6 +835,11 @@ def _place(axes, w_pt, h_pt, st: Style, top_pt=0.0):
         half, low, high = min(long, room) / 2, bottom, 1 - top
         y = min(max((low + high) / 2, half + 0.01), room - half + 0.01)
         a.yaxis.label.set_y((y - low) / max(high - low, 0.05))
+        wide = _text_width(a.get_xlabel(), st.label_pt) / w_pt             # the same for a long x label
+        a.xaxis.label.set_fontsize(st.label_pt * min(1, 0.98 / max(wide, 1e-9)))
+        half, low, high = min(wide, 0.98) / 2, left, 1 - right
+        x = min(max((low + high) / 2, half + 0.01), 0.99 - half)
+        a.xaxis.label.set_x((x - low) / max(high - low, 0.05))
 
 
 def shorten(text, n):

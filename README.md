@@ -1,8 +1,8 @@
 <p align="center"><img src="assets/xview_logo.png" width="112" alt="XView logo"></p>
 <h1 align="center">XView</h1>
 <p align="center"><b>From diffractometer file to finished figure.</b><br>
-Analyze and plot XRD, XRR and rocking curves.</p>
-<p align="center"><a href="https://github.com/connectlattice/XView/releases">Download</a> · <a href="GUIDE.md">User guide</a> · <a href="https://connectlattice.net/">Website</a> · <a href="https://github.com/connectlattice/XView/issues">Report a problem</a></p>
+Analyze and plot XRD, XRR, rocking curves and phi scans.</p>
+<p align="center"><a href="https://github.com/connectlattice/XView/releases">Download</a> · <a href="XView_Manual.pdf">User manual (PDF)</a> · <a href="GUIDE.md">User guide</a> · <a href="https://connectlattice.net/">Website</a> · <a href="https://github.com/connectlattice/XView/issues">Report a problem</a></p>
 
 ![Comparing XRD scans in XView](assets/xrd.png)
 
@@ -11,18 +11,20 @@ Analyze and plot XRD, XRR and rocking curves.</p>
 ## What you can do
 
 - **Open** files of Rigaku, Bruker, Malvern Panalytical and other diffractometers, and any text or Excel table with angle and intensity
-- **XRD:** peak search and fit, d, FWHM, crystallite size, Kα2, background, alignment to a substrate peak, reference lines of 20 materials
+- **XRD:** peak search and fit, d, FWHM, crystallite size, Kα2, background, alignment to a substrate peak, reference lines of common films and substrates
 - **XRR:** thickness from the fringes, critical angle, electron density
-- **XRR layer model:** fit of thickness, density and roughness of every layer, with density profile
-- **Rocking curves (ω, φ, χ):** Gauss and pseudo-Voigt fit with FWHM in degrees and arcsec, R², and two peaks for a narrow peak on a broad one
+- **XRR layer model:** fit of thickness, density and roughness of every layer, with density profile, comparison of models, and a report
+- **Rocking curves (ω, χ):** FWHM in degrees and arcsec with Gauss, Lorentz, Voigt, pseudo-Voigt, Pearson VII or an asymmetric peak, a ranking of these functions, and two peaks for a narrow peak on a broad one
+- **Phi scans:** the layers of an epitaxial stack below each other, symmetry, FWHM and in-plane rotation
+- **Smooth** noisy scans. The measured points are never changed
 - **Compare** many files with offset, normalization, color palettes and exact axis ranges
 - **Export** figures as TIFF, JPG or PNG up to 1000 dpi, PDF, SVG or PowerPoint, and clean data for Origin
 
-| XRR | Rocking curve |
+| XRR layer model | Phi scan |
 |---|---|
-| ![XRR](assets/xrr.png) | ![Rocking curve](assets/rocking.png) |
+| ![XRR layer model](assets/xrr.png) | ![Phi scan](assets/phi.png) |
 
-All pictures show the synthetic demo data that comes with the program (**Import → Demo data**).
+All pictures show made-up curves, not measurements.
 
 ## Install
 
@@ -32,7 +34,7 @@ All pictures show the synthetic demo data that comes with the program (**Import 
 
 You need 64-bit Windows 10 or 11. The program is not signed, so Windows may show a warning: choose **More info**, then **Run anyway**.
 
-XView goes online only when you choose **Help → Check for updates**, and sends no data about you or your measurements.
+Once a day at the start, XView asks GitHub if there is a newer version, and offers it to you. You can switch this off in the **Help** menu. It sends no data about you or your measurements.
 
 ## Run from source
 
@@ -43,7 +45,7 @@ python -m pip install -r requirements.txt
 python app.py
 ```
 
-Run the tests with `python -m unittest discover -s tests`. `build_windows_exe.bat` makes the Windows program, and the installer if [Inno Setup](https://jrsoftware.org/isinfo.php) is installed.
+Run the tests with `python -m unittest discover -s tests`. `manual/make_manual.py` makes the PDF manual. `build_windows_exe.bat` makes the Windows program, and the installer if [Inno Setup](https://jrsoftware.org/isinfo.php) is installed.
 
 `xv_read.py` and `xv_core.py` have no interface code, so you can use them in your own scripts:
 

@@ -18,7 +18,7 @@ from xv_core import ELEMENTS, R_E, critical_angle, least_squares, noise_level, p
 # density of the bulk material in g/cm³
 DENSITIES = {
     "AlN": 3.26, "ScN": 4.27, "GaN": 6.15, "InN": 6.81, "TiN": 5.40, "HfN": 13.8, "NbN": 8.47, "Si3N4": 3.17, "Al2O3": 3.987, "SiO2": 2.20,
-    "HfO2": 10.0, "ZrO2": 5.9, "TiO2": 4.23, "Ga2O3": 5.95, "ZnO": 5.61, "MgO": 3.58, "In2O3": 7.18, "SrTiO3": 5.12, "BaTiO3": 6.02,
+    "HfO2": 10.0, "ZrO2": 5.9, "Hf0.5Zr0.5O2": 8.3, "BiFeO3": 8.34, "TiO2": 4.23, "Ga2O3": 5.95, "ZnO": 5.61, "MgO": 3.58, "In2O3": 7.18, "SrTiO3": 5.12, "BaTiO3": 6.02,
     "Si": 2.329, "Ge": 5.323, "GaAs": 5.318, "SiC": 3.21, "C": 2.2, "Al": 2.70, "Ti": 4.51, "Cr": 7.19, "Ni": 8.91, "Cu": 8.96,
     "Mo": 10.28, "Ru": 12.45, "Ag": 10.49, "Ta": 16.65, "W": 19.25, "Pt": 21.45, "Au": 19.30, "MoS2": 5.06,
 }
@@ -27,7 +27,7 @@ CORES = min(8, os.cpu_count() or 1)
 POOL = ThreadPoolExecutor(CORES)
 
 # names of substrates. The orientation makes no difference for XRR, but it helps to recognize the sample
-SUBSTRATES = {"Sapphire (0006)": "Al2O3", "Si (100)": "Si", "Si (111)": "Si"}
+SUBSTRATES = {"Sapphire (0006)": "Al2O3", "Si (100)": "Si", "Si (111)": "Si", "STO (001)": "SrTiO3", "STO (111)": "SrTiO3"}
 
 
 def formula_of(material):
@@ -224,6 +224,12 @@ class Problem:
         a = np.abs(r)
         c = np.where(a < 3, r ** 2, 6 * a - 9).mean(1)
         return np.where(np.isfinite(c), c, 1e30)
+
+    def deviation(self):
+        """The same measure as after a fit, for the values as they are now"""
+        r = (np.log10(self.curves(self.base[None])[0] + self.k / self.points) - self.target) * self.weight
+        a = np.abs(r)
+        return float(np.sqrt(np.where(a < 3, r ** 2, 6 * a - 9).mean()))
 
     def curve(self, x):
         """Intensity of the model as it is now"""

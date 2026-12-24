@@ -1,7 +1,7 @@
 ; Inno Setup script for the XView installer.
-; tools\build_windows.ps1 calls it like this:  ISCC.exe /DAppVersion=1.1 XView.iss
+; tools\build_windows.ps1 calls it like this:  ISCC.exe /DAppVersion=1.2 XView.iss
 #ifndef AppVersion
-  #error Give the version: ISCC.exe /DAppVersion=1.1 XView.iss
+  #error Give the version: ISCC.exe /DAppVersion=1.2 XView.iss
 #endif
 
 [Setup]
@@ -39,6 +39,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [InstallDelete]
 ; Files of an older version that the new one no longer has
 Type: filesandordirs; Name: "{app}\_internal"
+; Shortcuts of older versions: their names had no version, or another one
+Type: files; Name: "{autodesktop}\XView.lnk"
+Type: files; Name: "{autodesktop}\XView ?.*.lnk"
+Type: files; Name: "{autoprograms}\XView.lnk"
+Type: files; Name: "{autoprograms}\XView ?.*.lnk"
 
 [Files]
 Source: "dist\XView_app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -46,8 +51,8 @@ Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\XView"; Filename: "{app}\XView.exe"
-Name: "{autodesktop}\XView"; Filename: "{app}\XView.exe"; Tasks: desktopicon
+Name: "{autoprograms}\XView {#AppVersion}"; Filename: "{app}\XView.exe"
+Name: "{autodesktop}\XView {#AppVersion}"; Filename: "{app}\XView.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\XView.exe"; Description: "{cm:LaunchProgram,XView}"; Flags: nowait postinstall skipifsilent

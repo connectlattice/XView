@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>XView {{VERSION}} User Manual</title>
+<meta name="author" content="Shahbaz Afzal"><meta name="description" content="How to analyze XRD, XRR, rocking curves and phi scans with XView">
+<style>
+@page { size: A4; margin: 22mm 20mm 20mm; @bottom-left { content: "XView {{VERSION}} User Manual"; font: 8.5pt Inter; color: #5B6470 } @bottom-right { content: counter(page); font: 8.5pt Inter; color: #5B6470 } }
+@page cover { margin: 0; @bottom-left { content: none } @bottom-right { content: none } }
+* { box-sizing: border-box }
+body { font: 10.5pt/1.5 Inter, sans-serif; color: #1D232B; margin: 0 }
+.cover { page: cover; height: 297mm; padding: 62mm 24mm 0; position: relative; break-after: page; border-left: 9mm solid #1E7F42 }
+.cover img { width: 34mm; display: block; margin-bottom: 12mm }
+.cover h1 { font-size: 40pt; line-height: 1.05; margin: 0; letter-spacing: -.02em; bookmark-level: none; string-set: none; break-before: auto; border: 0; padding: 0; color: #1D232B }
+.cover .sub { font-size: 19pt; margin: 3mm 0 12mm; color: #1E7F42 }
+.cover p { font-size: 11.5pt; max-width: 130mm }
+.cover .who { position: absolute; bottom: 24mm; left: 24mm; right: 24mm; font-size: 10pt; color: #3A424D }
+.cover .who p { font-size: 10pt; margin: 0 0 2mm; max-width: none }
+h1 { font-size: 20pt; line-height: 1.2; margin: 14mm 0 5mm; color: #1E7F42; break-after: avoid; letter-spacing: -.01em }
+h1.page { break-before: page; margin-top: 0 } .nb { white-space: nowrap }
+h2 { font-size: 13pt; margin: 7mm 0 2mm; break-after: avoid }
+p { margin: 0 0 2.6mm; orphans: 2; widows: 2 } ul, ol { margin: 0 0 3mm; padding-left: 6mm } li { margin-bottom: 1.3mm }
+b.ui { font-weight: 600; color: #174F9C }
+code { font: 9.2pt "DejaVu Sans Mono", monospace; background: #F0F2F5; padding: 0 1mm }
+figure { margin: 4mm 0 5mm; break-inside: avoid } figure img { width: 100%; display: block; border: .3mm solid #C9D0D8 }
+figcaption { font-size: 9pt; color: #4A535F; margin-top: 1.5mm }
+.w70 { width: 70% } .w55 { width: 55% } .w80 { width: 80% }
+table { width: 100%; border-collapse: collapse; margin: 3mm 0 5mm; font-size: 9.6pt; line-height: 1.4 }
+th { text-align: left; font-weight: 600; background: #EAF3ED; border-bottom: .4mm solid #1E7F42 } th, td { padding: 1.7mm 2.2mm; vertical-align: top }
+.keep { break-inside: avoid }
+td { border-bottom: .2mm solid #D5DAE0 } tr { break-inside: avoid }
+.note { background: #FFF6E0; border: .3mm solid #E9CF8A; padding: 3mm 4mm; margin: 4mm 0; break-inside: avoid } .note p:last-child { margin: 0 }
+nav h1 { bookmark-level: none } nav ol { list-style: none; padding: 0; font-size: 11.5pt } nav li { margin-bottom: 2.6mm }
+nav a { color: inherit; text-decoration: none } nav a::after { content: leader(".") " " target-counter(attr(href), page); color: #5B6470 }
+.map { position: relative } .map i { position: absolute; width: 6.4mm; height: 6.4mm; margin: -3.2mm 0 0 -3.2mm; border-radius: 50%; background: #C2185B; color: #fff; font: 600 9.5pt/6.4mm Inter; text-align: center; border: .3mm solid #fff }
+.two { display: flex; gap: 6mm; align-items: flex-start } .two > * { flex: 1 } .two figure { margin-top: 0 }
+.eq { text-align: center; font-size: 12pt; margin: 3mm 0 } a { color: #174F9C }
+sub, sup { font-size: 70%; line-height: 0 }
+</style></head><body>
+
+<section class="cover"><img src="../assets/xview_logo.png" alt="">
+<h1>XView</h1><p class="sub">User Manual, version {{VERSION}}</p>
+<p>From diffractometer file to finished figure: XRD, X-ray reflectivity, rocking curves and phi scans.</p>
+<div class="who"><p><b>Developed by Shahbaz Afzal</b>, PhD student in Professor Changjian LI’s group</p>
+<p>Department of Materials Science and Engineering, Southern University of Science and Technology (SUSTech), Shenzhen, China</p>
+<p><a href="https://connectlattice.net">connectlattice.net</a> &nbsp;·&nbsp; <a href="mailto:shahbazafzal2216@gmail.com">shahbazafzal2216@gmail.com</a> &nbsp;·&nbsp; December 2026</p></div></section>
+
+<nav><h1 style="margin-top:0">Contents</h1><ol>
+<li><a href="#install">1&ensp;Install XView</a></li><li><a href="#first">2&ensp;First steps</a></li><li><a href="#files">3&ensp;Files, type and wavelength</a></li>
+<li><a href="#xrd">4&ensp;XRD: peaks and reference lines</a></li><li><a href="#smooth">5&ensp;Smoothing</a></li><li><a href="#xrr">6&ensp;XRR: thickness from the fringes</a></li>
+<li><a href="#model">7&ensp;XRR: layer model and report</a></li><li><a href="#rc">8&ensp;Rocking curves</a></li><li><a href="#phi">9&ensp;Phi scans</a></li>
+<li><a href="#look">10&ensp;Scales, axes and colors</a></li><li><a href="#export">11&ensp;Export figures and data</a></li><li><a href="#calc">12&ensp;How the values are calculated</a></li>
+<li><a href="#help">13&ensp;Problems and solutions</a></li><li><a href="#keys">14&ensp;Menus and keyboard shortcuts</a></li></ol>
+<p style="margin-top:10mm">All pictures show made-up curves, not measurements. The curves are not part of the program.</p>
+<p>Words in <b class="ui">blue</b> are buttons, menus and fields in the program.</p></nav>
+
+<h1 class="page" id="install">1&ensp;Install XView</h1>
+<p>You need 64-bit Windows 10 or 11. Python and an administrator password are not needed.</p>
+<ol><li>Open <a href="https://github.com/connectlattice/XView/releases">github.com/connectlattice/XView/releases</a>.</li>
+<li>Under <b>Assets</b>, download the file that ends in <code>_Setup.exe</code>.</li>
+<li>Start it and follow the steps. The icon on the desktop is called <b>XView {{VERSION}}</b>, so you always see which version you have.</li></ol>
+<div class="note"><p><b>Windows shows a blue warning?</b> The program is not signed, so Windows does not know it. Download it only from the page above, then choose <b class="ui">More info</b> and <b class="ui">Run anyway</b>.</p></div>
+<p><b>No permission to install?</b> Download the file that ends in <code>_Portable.exe</code> and start it directly. It opens more slowly.</p>
+<h2>Update</h2><p>If the PC is online, XView looks for a newer version once a day when it starts. If there is one, a window asks whether you want to update:</p>
+<ul><li><b class="ui">Yes</b> downloads the new Setup file with your browser. Close XView and open that file. It replaces the older version and its icon, and your settings are kept.</li>
+<li><b class="ui">No</b> changes nothing. Tick <b class="ui">Do not ask again for this version</b> if you do not want to be asked about it again.</li></ul>
+<p>To look yourself, choose <b class="ui">Help → Check for updates</b>. To switch the daily check off, untick <b class="ui">Help → Check for updates at the start</b>. XView sends nothing about you or your data.</p>
+<h2>Remove</h2><p>Windows <b class="ui">Settings → Apps → Installed apps → XView → Uninstall</b>. Your measurement files are not touched.</p>
+
+<h1 class="page" id="first">2&ensp;First steps</h1>
+<ol><li>Drop your files or a folder on the window, or click <b class="ui">Open files…</b>. You can mix all types.</li>
+<li>Look at the columns <b class="ui">Type</b> and <b class="ui">Status</b>. If a type is wrong, right-click the row (chapter 3).</li>
+<li>Click a row to see its plot. The tabs XRD, XRR, Rocking curve and Phi scan compare all ticked rows of that type.</li><li>Click <b class="ui">Export…</b> to save figures and data.</li></ol>
+<figure style="width:76%;margin:2mm 0 3mm"><div class="map"><img src="img/main.png"><i style="left:1.4%;top:16.6%">1</i><i style="left:27%;top:16.6%">2</i><i style="left:27%;top:89%">3</i><i style="left:52%;top:4.4%">4</i><i style="left:66%;top:8.1%">5</i><i style="left:62%;top:11.7%">6</i><i style="left:97%;top:80%">7</i><i style="left:33.5%;top:9.3%">8</i></div>
+<figcaption>The main window with an XRD scan of a film on a substrate.</figcaption></figure>
+<table style="font-size:8.8pt;line-height:1.25;margin-bottom:0"><tr><th style="width:12mm">No.</th><th>Part</th><th>What it does</th></tr>
+<tr><td>1</td><td>Tick box</td><td>Only ticked rows are compared and exported. Click the name to select a row.</td></tr>
+<tr><td>2</td><td>File list</td><td>One row per scan: color, type, wavelength, range and status.</td></tr>
+<tr><td>3</td><td>Quick&nbsp;settings</td><td>What belongs to this type of scan. This part changes with the tab. An orange line names other settings that are on.</td></tr>
+<tr><td>4</td><td>Menus</td><td><b class="ui">Analysis</b> holds all fits, <b class="ui">Settings</b> what belongs to the diffractometer.</td></tr>
+<tr><td>5</td><td>Tabs</td><td>Scan (the selected row), XRD, XRR, Rocking curve, Phi scan, All.</td></tr>
+<tr><td>6</td><td>Plot&nbsp;settings</td><td>Scale, axes, labels, reference lines, colors.</td></tr>
+<tr><td>7</td><td>Results</td><td><b class="ui">Copy table</b> copies all values for Origin or Excel.</td></tr>
+<tr><td>8</td><td>Export…</td><td>Saves figures and data of the ticked rows.</td></tr></table>
+<h2 style="margin-top:4mm">The words in the Status column</h2>
+<table class="keep" style="font-size:8.8pt;line-height:1.25;margin:0"><tr><td style="width:32mm"><b>OK</b></td><td>The scan was analyzed.</td></tr><tr><td><b>Check note</b></td><td>It was analyzed, but something needs your attention. Select the row and read the yellow line below the plot.</td></tr>
+<tr><td><b>Error</b></td><td>It could not be analyzed. Select the row to see why.</td></tr></table>
+
+<h1 class="page" id="files">3&ensp;Files, type and wavelength</h1>
+<p>XView looks at the content of a file, not only at its name. A file with several scans gives one row per scan.</p>
+<table><tr><th>Diffractometer</th><th>Files</th></tr>
+<tr><td>Rigaku</td><td><code>.ras</code> <code>.rasx</code> <code>.raw</code> (SmartLab) <code>.asc</code>, text</td></tr>
+<tr><td>Bruker, Siemens</td><td><code>.brml</code> <code>.raw</code> (versions 1 to 4) <code>.uxd</code>, text</td></tr>
+<tr><td>Malvern Panalytical, Philips</td><td><code>.xrdml</code> <code>.udf</code> <code>.csv</code>, text</td></tr>
+<tr><td>Others</td><td><code>.xy</code> <code>.xye</code> <code>.txt</code> <code>.dat</code> <code>.csv</code> <code>.xlsx</code> <code>.xls</code> <code>.mdi</code> <code>.cpi</code>, FullProf</td></tr></table>
+<p>If a file cannot be opened, export the scan as text on the diffractometer computer: one column with the angle and one with the intensity. Reciprocal space maps are not supported.</p>
+<h2>Type and wavelength</h2>
+<div class="two"><div><p>The type is found from the scan axis, the angle range and the file name. The wavelength is read from the file. A gray wavelength was not in the file: Cu Kα1 (1.540593 Å) is assumed.</p>
+<p>To change them, <b>right-click the row</b> and choose <b class="ui">Type</b> or <b class="ui">Wavelength…</b>, or open <b class="ui">Settings → Type and wavelength</b> for many files at once.</p></div>
+<figure><img src="img/type.png"></figure></div>
+<h2>Diffractometer</h2>
+<div class="two"><div><p><b class="ui">Settings → Diffractometer</b> is kept for the next time.</p><p><b>Instrument width:</b> the FWHM that your diffractometer gives for a perfect crystal. It is removed from the crystallite size.<br>
+<b>Kα2 in the beam:</b> tick it if there is no monochromator.<br><b>Counts per second:</b> divides by the counting time in the file.</p></div>
+<figure><img src="img/machine.png"></figure></div>
+
+<h1 class="page" id="xrd">4&ensp;XRD: peaks and reference lines</h1>
+<figure><img src="img/xrd.png"><figcaption>Three scans in the tab XRD, with peak labels and reference lines. The film peak of scan C is too far away from ZnO 002, so it has no reference line there.</figcaption></figure>
+<p>Every peak that stands out clearly from the noise is fitted and listed with 2θ, d, height, FWHM, area and crystallite size. Tick <b class="ui">Peak labels</b> to write the positions into the plot.</p>
+<h2>Add or remove a peak</h2><p>In the tab Scan, <b>double-click</b> at a peak to add it, or at a labeled peak to remove it. <b class="ui">Analysis → Find peaks automatically again</b> undoes this.</p>
+<div class="keep"><h2>Peaks and baseline</h2>
+<div class="two"><div><p>Open it with the button on the left or with Ctrl+B.</p>
+<p><b class="ui">Peak sensitivity</b> says how clearly a peak must stand out. <b>Normal</b> is 5 times the counting noise. <b>High</b> finds weaker peaks, but it can take noise for a peak, so look at them with care.</p>
+<p><b class="ui">Subtract background</b> removes the slow part of the curve.</p>
+<p><b>Area between two angles:</b> type both angles, or zoom to a peak and click <b class="ui">Use the zoomed range</b>. No fit is needed.</p></div>
+<figure><img src="img/peaks.png"></figure></div></div>
+<div class="keep"><h2>Reference lines</h2>
+<div class="two"><div><p>Click <b class="ui">Reference lines…</b> and tick the materials of your sample.</p>
+<p>A line is shown <b>only if the scan has a peak there</b>, not farther away than the distance you set. Use a larger distance for strained or alloyed films, and a smaller one to tell close peaks apart, such as BFO and STO.</p>
+<p>Si, STO and BFO are listed by surface: <b>Si (100)</b> and <b>Si (111)</b> are separate entries, because only the planes parallel to the surface appear in a 2θ-ω scan.</p>
+<p>A star marks a forbidden reflection, for example Si 200*. It can still appear by multiple diffraction.</p>
+<p><b>Own lines</b> are typed as 2θ and name, for example <code>34.42 ZnO 002</code>.</p></div>
+<figure><img src="img/reference.png"></figure></div></div>
+<h2>Align to the substrate</h2><p>Type the 2θ of a known peak in <b class="ui">Align peak to</b>, for example 42.91 for MgO 200. Every scan is moved so that this peak sits exactly there. The note tells by how much.</p>
+
+<h1 class="page" id="smooth">5&ensp;Smoothing</h1>
+<div class="two"><div><p>Use it for noisy scans, such as powder XRD. Open it with <b class="ui">Smoothing…</b> on the left or Ctrl+M. It applies to all scans of one type.</p>
+<table><tr><td><b>Savitzky–Golay</b></td><td>keeps the height of peaks best; a good first choice</td></tr><tr><td><b>Moving average</b></td><td>simple, makes narrow peaks lower</td></tr><tr><td><b>Gauss</b></td><td>smooth curves, no ripples</td></tr></table></div>
+<figure><img src="img/smooth.png"></figure></div>
+<p>The measured points are never changed. They stay visible in pale gray, and all fits use them. If you tick <b class="ui">Calculate with the smoothed data too</b>, widths and crystallite sizes can become wrong, and a note reminds you.</p>
+<figure class="w80"><img src="img/smoothed.png"><figcaption>Savitzky–Golay over 15 points, zoomed to the weak part of a scan.</figcaption></figure>
+
+<h1 class="page" id="xrr">6&ensp;XRR: thickness from the fringes</h1>
+<figure><img src="img/xrr.png"><figcaption>Left: curve with the critical angle and the fringe minima. Right: thickness spectrum.</figcaption></figure>
+<p>For a single film, the thickness comes directly from the distance of the fringes, without any model. The spectrum shows every period in the curve. In a stack, some periods belong to the sum of two layers.</p>
+<ul><li>Choose <b class="ui">I × q⁴, log scale</b> to see weak fringes better.</li><li><b class="ui">Thickness from 2θ</b> uses only a part of the curve, for example without the noisy end.</li><li>For density and roughness, use the layer model.</li></ul>
+
+<h1 class="page" id="model">7&ensp;XRR: layer model and report</h1>
+<p>The model calculates the curve of a stack of layers and finds the thickness, density and roughness that fit best.</p>
+<figure><img src="img/model.png"><figcaption>A made-up stack of two layers on Si. The green dashed curve is a model that was kept before the fit.</figcaption></figure>
+<h2>What you need to know before</h2>
+<table class="keep"><tr><th>You enter</th><th>How exact</th></tr><tr><td>Layers from the surface down to the substrate</td><td>the right order and materials</td></tr>
+<tr><td>Thickness</td><td>an estimate. The limits must include the real value</td></tr><tr><td>Density</td><td>filled in for you. Sputtered or PLD films are often a few % lighter than the bulk</td></tr>
+<tr><td>Roughness</td><td>filled in for you. Usual values are 0.2 to 2 nm</td></tr></table>
+<h2>Steps</h2>
+<ol><li>Select the XRR curve and click <b class="ui">Layer model…</b> (Ctrl+L).</li><li>Choose the substrate in the last row: Sapphire (0006), Si (100), Si (111), STO (001) or STO (111). Add the layers above it. Any formula works, for example <code>Mg0.2Zn0.8O</code>.</li>
+<li>Type your estimates. The curve and the <b>deviation</b> in the yellow line follow at once.</li>
+<li>Click <b class="ui">Fit</b>. It searches everything between the limits. <b class="ui">Refine</b> is faster, for values that are already close.</li>
+<li>Compare the curves by eye. A deviation of about 1 or less is good.</li></ol>
+<h2>Compare several models</h2><p><b class="ui">Keep for comparison</b> keeps the present values as Model A, B and so on. They stay in the plot as dashed curves with their own deviation. <b class="ui">Use selected</b> goes back to one of them. This is the way to test, for example, whether a thin surface oxide improves the fit.</p>
+<div class="note"><p><b>More layers always fit better.</b> Each one adds three values. Add a layer only if you have a reason for it, and be careful if a density ends far away from the bulk value or at its limit.</p></div>
+<ul><li><b>Si substrates</b> have 1 to 2 nm of native oxide. Add SiO2 directly above the substrate.</li><li><b>2θ shift:</b> tick it if the critical angle does not fit although the substrate is right.</li>
+<li>XRR cannot tell the orientation: Si (100) and Si (111) give the same curve.</li></ul>
+<h2>Report</h2>
+<div class="two"><div><p>Click <b class="ui">Report…</b> and choose a folder. XView makes a folder with</p>
+<ul><li><code>XRR_report.pdf</code> and <code>.html</code>: layers, values, fit, residual and density profile</li><li>the drawings as pictures</li><li>measured and calculated curve, residual, background, density profile, fringes and spectrum as text files</li><li><code>Layers.csv</code>, and <code>Model.json</code> to open the model again</li></ul></div>
+<figure><img src="img/report_layers.png"><figcaption>The drawing of the layers.</figcaption></figure></div>
+
+<h1 class="page" id="rc">8&ensp;Rocking curves</h1>
+<figure class="w55"><img src="img/rocking.png"><figcaption>Gauss fit and the chosen function, with FWHM in degrees and arcsec.</figcaption></figure>
+<p>Click <b class="ui">Rocking curve fit…</b> (Ctrl+G) to choose the function and to see the residual.</p>
+<figure class="w80"><img src="img/rocking_fit.png"><figcaption>The fit window. The gray limits are automatic.</figcaption></figure>
+<table class="keep"><tr><th>Function</th><th>Use it for</th></tr><tr><td>Gauss</td><td>peaks without wide tails, for example from the tilt of many grains</td></tr><tr><td>Lorentz</td><td>sharp peaks with wide tails</td></tr>
+<tr><td>Pseudo-Voigt</td><td>most films: a mixture of both</td></tr><tr><td>Voigt</td><td>the exact form of that mixture</td></tr><tr><td>Pearson VII</td><td>tails between both, in another form</td></tr><tr><td>Asymmetric pseudo-Voigt</td><td>peaks with one steeper side</td></tr></table>
+<ul><li><b class="ui">Compare functions</b> ranks them. ΔBIC = 0 is the best one; below 6 is practically as good. Then prefer the simpler function.</li>
+<li><b>Fix a value:</b> type it. <b>Fit it again:</b> tick it. <b>Limits:</b> type, for example, <code>0.5 – 2</code>.</li>
+<li><b class="ui">Use for all ticked</b> gives the same fixed values and limits to all ticked rocking curves.</li><li><b>Two peaks</b> is for a narrow peak on a broad one.</li></ul>
+
+<h1 class="page" id="phi">9&ensp;Phi scans</h1>
+<p>A phi scan turns the sample around its surface normal. It shows the in-plane symmetry of an epitaxial layer and how it is turned relative to the layers below. Measure one scan per layer, without moving the sample on the holder.</p>
+<figure><img src="img/phi.png"><figcaption>A made-up stack. The peaks of layer B and the substrate are at the same angles; those of layer A are turned by 45°.</figcaption></figure>
+<div class="keep"><div class="two"><div><h2 style="margin-top:0">Order and names</h2><p>The layer with the widest peaks comes first and the substrate last. If you want another order, drag a name or use <b class="ui">Up</b> and <b class="ui">Down</b>.</p>
+<p>Double-click a name to change it, for example to <code>Layer A (101)</code>. Untick a file in the list to leave it out. One layer on a substrate, or a single scan, works in the same way.</p></div>
+<figure><img src="img/left_phi.png"></figure></div></div>
+<h2>What the numbers say</h2>
+<ul><li><b>Number of peaks:</b> 6 evenly spaced peaks of a (111) cubic layer mean two domains turned by 60°, because one crystal gives only 3.</li>
+<li><b>FWHM:</b> the in-plane spread (twist) of the layer. Peaks narrower than the step of the scan get no value.</li>
+<li><b>In-plane rotation:</b> the smallest angle between the peaks of two layers. It compares the planes that you measured, not the crystal axes.</li>
+<li><b>Share of the area:</b> shows if some domains are larger than others.</li></ul>
+
+<h1 class="page" id="look">10&ensp;Scales, axes and colors</h1>
+<h2 style="margin-top:0">Scale</h2><p>Every type can be shown on a <b>linear</b>, <b>log</b> or <b>square root</b> scale. The square root scale shows weak peaks better than the linear one, without the strong noise of the log scale.</p>
+<figure class="w55"><img src="img/sqrt.png"><figcaption>The scans of chapter 4 on the square root scale.</figcaption></figure>
+<h2>Axes</h2>
+<figure><img src="img/axes.png"><figcaption>Click Axes… next to the scale.</figcaption></figure>
+<ul><li><b>Title:</b> your own text for the x and the y axis. <code>H_{2}O</code> gives a subscript, <code>cm^{-1}</code> a superscript.</li>
+<li><b>Major ticks, Minor ticks:</b> In, Out or None, for each axis.</li><li><b>From, To, Increment:</b> empty means automatic. <b class="ui">Use zoomed view</b> takes the present view.</li>
+<li>Titles and ticks are kept for the next time and used in exported figures. Ranges are not kept.</li></ul>
+<h2>Colors and legend</h2><p>Click a color in the file list to change one curve, or choose a palette. <b class="ui">Settings → My palettes…</b> makes your own. Right-click a row to change its legend text.</p>
+
+<h1 class="page" id="export">11&ensp;Export figures and data</h1>
+<figure><img src="img/export.png"><figcaption>The preview shows the figure as it will be saved.</figcaption></figure>
+<ul><li>Figures: TIFF, JPG, PNG, PDF, SVG or PowerPoint, up to 1000 dpi.</li><li>Size, text size and line width are given in mm and pt, as journals ask for them.</li>
+<li>Data for Origin: one Excel file or text files, with measured, plotted and fitted curves.</li><li>Tables of all peaks, thicknesses, FWHM values and in-plane rotations as CSV.</li></ul>
+
+<h1 class="page" id="calc">12&ensp;How the values are calculated</h1>
+<table><tr><td style="width:44mm"><b>d</b></td><td>λ / (2 sin θ)</td></tr>
+<tr><td><b>Crystallite size</b></td><td>0.9 λ / (β cos θ), with β² = FWHM² − instrument width². It is a lower limit, because strain also makes peaks wider. Above 300 nm it is not shown.</td></tr>
+<tr><td><b>Peak fit</b></td><td>pseudo-Voigt, Gauss or Lorentz on a straight background, weighted with the counting noise; peaks that overlap are fitted together</td></tr>
+<tr><td><b>Thickness from fringes</b></td><td>2π / (distance of the fringes in √(q² − q<sub>c</sub>²))</td></tr>
+<tr><td><b>Electron density</b></td><td>π θ<sub>c</sub>² / (r<sub>e</sub> λ²)</td></tr>
+<tr><td><b>Layer model</b></td><td>Parratt recursion with the roughness factor of Nevot and Croce; atomic scattering factors of C. T. Chantler (NIST)</td></tr>
+<tr><td><b>Deviation</b></td><td>root mean square of the differences of log₁₀ of the intensity, divided by counting noise and a floor of 7 %</td></tr>
+<tr><td><b>Rocking curve</b></td><td>least squares, all points count the same; R² = 1 − Σ(y − fit)² / Σ(y − mean)²</td></tr>
+<tr><td><b>ΔBIC</b></td><td>n ln(sum of squares / n) + k ln n, compared with the best function; n points, k fitted values</td></tr>
+<tr><td><b>In-plane rotation</b></td><td>difference of the mean peak positions of two layers within one period</td></tr></table>
+<p>The ± values come from the counting noise only. The real uncertainty is larger. More details are in <b class="ui">Help → How the values are calculated</b>.</p>
+
+<h1 class="page" id="help">13&ensp;Problems and solutions</h1>
+<table><tr><th style="width:62mm">Problem</th><th>Solution</th></tr>
+<tr><td>A scan is in the wrong tab</td><td>Right-click its row and choose the <b class="ui">Type</b>.</td></tr>
+<tr><td>A film peak has no label</td><td>Set <b class="ui">Peak sensitivity</b> to High, or double-click the peak in the tab Scan.</td></tr>
+<tr><td>Noise is labeled as a peak</td><td>Double-click it to remove it, or set <b class="ui">Peak sensitivity</b> to Low.</td></tr>
+<tr><td>A reference line is missing</td><td>The scan has no peak close enough. Make the distance larger, or tick <b class="ui">Show all lines</b>.</td></tr>
+<tr><td>All peaks are moved by the same amount</td><td>Use <b class="ui">Align peak to</b> with the substrate peak.</td></tr>
+<tr><td>The XRR fit is bad near the critical angle</td><td>Start the fit range a little higher, or tick the 2θ shift.</td></tr>
+<tr><td>A fitted density is far from the bulk value</td><td>Check the order of the layers and the substrate. Try the fit with the density fixed.</td></tr>
+<tr><td>Results changed after smoothing</td><td>Untick <b class="ui">Calculate with the smoothed data too</b>.</td></tr>
+<tr><td>The program does something wrong</td><td><b class="ui">Help → Report a problem</b>. Please add the file, if you may share it.</td></tr></table>
+
+<h1 id="keys">14&ensp;Menus and keyboard shortcuts</h1>
+<table class="keep">{{KEYS}}</table>
+<p><b class="ui">Tools → Calculator</b> turns 2θ into d, q and lattice constant, and calculates crystallite size, thickness from fringes and density from the critical angle. <b class="ui">Tools → File header</b> shows everything the diffractometer wrote into the file.</p>
+<p>XView is free software under the GNU General Public License, version 3. It comes without any warranty. Check important results independently before you publish them.</p>
+
+</body></html>

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Shahbaz Afzal and the XView contributors
-"""Calculations: peaks of XRD scans, film thickness from XRR, width of rocking curves. No interface code."""
+"""Calculations: peaks of XRD scans, film thickness from XRR, smoothing, tables. No interface code.
+
+Rocking curves are in xv_rocking.py, phi scans in xv_phi.py, layer models of XRR curves in xv_model.py."""
 from __future__ import annotations
 
 import csv
@@ -22,24 +24,37 @@ PEAK_COLUMNS = (("x", "2θ", "°"), ("d", "d", "Å"), ("height", "Height", ""), 
                 ("size", "Crystallite size", "nm"), ("ref", "Nearest reference line", ""))
 XRR_COLUMNS = (("t1", "Thickness 1\n(strongest)", "nm"), ("t2", "Thickness 2", "nm"), ("t3", "Thickness 3", "nm"),
                ("res", "Thickness\nresolution", "nm"), ("tc", "Critical angle\n2θc", "°"), ("rho_e", "Electron density", "e/Å³"))
-RC_COLUMNS = (("center", "Center", "°"), ("fwhm", "FWHM (fit)", "°"), ("arcsec", "FWHM (fit)", "arcsec"),
+PHI_COLUMNS = (("n", "Peak", ""), ("x", "φ", "°"), ("gap", "Distance to\nthe next peak", "°"), ("fwhm", "FWHM", "°"), ("height", "Height", ""),
+               ("area", "Area", ""), ("share", "Share of\nthe area", "%"))
+RC_COLUMNS = (("func", "Function", ""), ("center", "Center", "°"), ("fwhm", "FWHM (fit)", "°"), ("arcsec", "FWHM (fit)", "arcsec"),
               ("direct", "FWHM (read off)", "°"), ("height", "Height", ""), ("eta", "Lorentz part", "%"),
               ("r2", "R²", ""), ("gauss", "FWHM\n(Gauss fit)", "°"), ("gauss_r2", "R²\n(Gauss fit)", ""))
 
 
 @dataclass
+class Smoothing:
+    method: str = ""                    # "" = off, "mean", "sg" (Savitzky-Golay), "gauss"
+    points: int = 9                     # width of the window (Gauss: FWHM), in points
+    fit: bool = False                   # calculate with the smoothed data, not only show them
+
+
+@dataclass
 class Options:
-    shape: str = "pv"
+    shape: str = "pv"                   # XRD peaks: "pv", "g", "l"
     background: bool = False            # subtract the background of XRD scans
     limit: float = 5                    # smallest peak, in units of the noise
     ka2: bool = False                   # every peak has a Kα2 partner
     instrument: float = 0               # peak width of the instrument, degrees
     align: float = 0                    # move the scan so that the peak near this 2θ sits exactly there
     cps: bool = False                   # counts per second where the time is known
-    refs: tuple = ()                    # [(2θ-independent) (name, d in Å), ...] for the column "Nearest reference line"
+    refs: tuple = ()                    # [(name, d in Å), ...] for the column "Reference line"
+    ref_near: float = 0.3               # a reference line belongs to a peak that is not farther away than this, degrees
     r_min: float = 0                    # XRR: 2θ range for the thickness, 0 = automatic
     r_max: float = 0
+    rc_shape: str = "pv"                # rocking curves: a key of xv_rocking.FUNCTIONS
     rc_peaks: int = 1                   # 2: a narrow peak on a broad one
+    rc_slope: bool = False              # background: a sloping line instead of a constant
+    smooth: dict = field(default_factory=dict)          # {kind: Smoothing}
 
 
 @dataclass
@@ -54,6 +69,8 @@ class Peak:
     d: float = float("nan")
     size: float = float("nan")
     ref: str = ""
+    extra: tuple = ()                   # rocking curves: values that belong to the function
+    read_off: bool = False              # no fit was possible: position and width come from the curve itself
 
 
 @dataclass
@@ -74,6 +91,8 @@ class Result:
     minima: object = None                               # positions of the fringe minima that gave the thickness
     notes: list = field(default_factory=list)
     model: object = None                                # XRR: fitted layer model (xv_model.Model)
+    smooth: object = None                               # smoothed intensity, if smoothing is on
+    lines: list = field(default_factory=list)           # [(text, d in Å), ...] reference lines that have a peak
 
 
 # --------------------------------------------------------------------------
@@ -114,19 +133,27 @@ def spacing(system, cell, hkl):
 
 
 # usual literature values at room temperature, for orientation. Strain and composition move the real peaks.
+# A name with a surface, such as "Si (100)", has only the planes parallel to it. * = forbidden, but seen as a weak, sharp peak.
 MATERIALS = {
     "AlN": ("hexagonal", (3.112, 4.982), "100 002 101 102 110 103 112 004"),
     "GaN": ("hexagonal", (3.189, 5.185), "100 002 101 102 110 103 004"),
     "ScN": ("cubic", (4.503,), "111 200 220"),
     "TiN": ("cubic", (4.242,), "111 200 220 222"),
     "Al₂O₃ (sapphire)": ("hexagonal", (4.759, 12.993), "012 104 110 006 113 0,0,12"),
-    "Si": ("cubic", (5.4310,), "111 220 311 400"),
+    "Sapphire (0006)": ("hexagonal", (4.759, 12.993), "006 0,0,12"),
+    "Si (100)": ("cubic", (5.4310,), "400 200*"),
+    "Si (111)": ("cubic", (5.4310,), "111 333 222*"),
     "4H-SiC": ("hexagonal", (3.073, 10.053), "004 008"),
     "6H-SiC": ("hexagonal", (3.081, 15.117), "006 0,0,12"),
     "β-Ga₂O₃": ("monoclinic", (12.23, 3.04, 5.80, 103.7), "-201 400 -402 020 -603"),
     "ZnO": ("hexagonal", (3.250, 5.207), "100 002 101 004"),
     "MgO": ("cubic", (4.212,), "111 200 220 400"),
-    "SrTiO₃": ("cubic", (3.905,), "100 110 111 200 300"),
+    "STO (001) = (100)": ("cubic", (3.905,), "001 002 003"),
+    "STO (111)": ("cubic", (3.905,), "111 222"),
+    "BFO (001)": ("cubic", (3.965,), "001 002 003"),                    # pseudocubic cell
+    "BFO (111)": ("cubic", (3.965,), "111 222"),
+    "HZO (orthorhombic)": ("orthorhombic", (5.25, 5.04, 5.063), "111 200 020 002 220 022 202"),          # mean of HfO2 and ZrO2
+    "HZO (monoclinic)": ("monoclinic", (5.13, 5.19, 5.30, 99.2), "-111 111 200 020 002"),              # mean of HfO2 and ZrO2
     "HfO₂ (orthorhombic)": ("orthorhombic", (5.24, 5.01, 5.05), "111 200 020 002 220"),
     "TiO₂ anatase": ("tetragonal", (3.785, 9.514), "101 004 200 105"),
     "TiO₂ rutile": ("tetragonal", (4.594, 2.959), "110 101 200 111 211"),
@@ -136,6 +163,10 @@ MATERIALS = {
     "W": ("cubic", (3.165,), "110 200 211"),
     "Al": ("cubic", (4.050,), "111 200 220"),
 }
+
+
+SHORT = {"Sapphire (0006)": "Al₂O₃", "HZO (monoclinic)": "m-HZO", "HZO (orthorhombic)": "o-HZO"}
+OLD_NAMES = {"Si": ("Si (100)", "Si (111)"), "SrTiO₃": ("STO (001) = (100)", "STO (111)")}               # settings of older versions
 
 
 def parse_hkl(text):
@@ -155,7 +186,20 @@ def reference_lines(names):
         if n in MATERIALS:
             system, cell, planes = MATERIALS[n]
             for p in planes.split():
-                out.append((f"{n.split(' (')[0]} {p.replace(',', ' ')}", spacing(system, cell, parse_hkl(p))))
+                name = SHORT.get(n) or n.split(" (")[0]
+                out.append((f"{name} {p.strip('*').replace(',', ' ')}" + (" (forbidden)" if "*" in p else ""), spacing(system, cell, parse_hkl(p.strip("*")))))
+    return out
+
+
+def match_lines(peaks, lines, lam, near):
+    """{index of the peak: (text, d, distance in 2θ)}. Every peak gets at most one line and every line one peak, the closest first."""
+    pairs = sorted((abs(p.x - a), i, k, p.x - a) for k, (_, d) in enumerate(lines) for a in [angle_of(d, lam)] if a == a
+                   for i, p in enumerate(peaks) if abs(p.x - a) <= near)
+    out, used = {}, set()
+    for _, i, k, off in pairs:
+        if i not in out and k not in used:
+            out[i] = (*lines[k], off)
+            used.add(k)
     return out
 
 
@@ -318,6 +362,67 @@ def background(y, points):
 # --------------------------------------------------------------------------
 # XRD
 # --------------------------------------------------------------------------
+def smoothed(y, how):
+    """The curve after smoothing. Narrow, strong peaks (a substrate) are left as they are: smoothing would only spoil them."""
+    y, n = np.asarray(y, float), max(3, int(how.points)) | 1
+    if not how.method or len(y) < n + 2:
+        return y
+    half = n // 2
+    if how.method == "gauss":
+        out = smooth(y, how.points / 2.3548)
+    else:
+        if how.method == "sg":                      # parabola through every window
+            t = np.arange(-half, half + 1.0)
+            k = np.linalg.pinv(np.vander(t, 3, increasing=True))[0]
+        else:
+            k = np.full(n, 1 / n)
+        left, right = 2 * y[0] - y[half:0:-1], 2 * y[-1] - y[-2:-half - 2:-1]        # mirrored ends keep the slope
+        out = np.convolve(np.r_[left, y, right], k[::-1], "valid")
+        out = np.maximum(out, min(0.0, float(y.min())))
+    noise = noise_level(y)
+    far = np.abs(out - y) > 6 * np.sqrt(noise * np.maximum(np.maximum(y, out), noise))          # more than noise can explain
+    if far.any():
+        near = np.convolve(far, np.ones(2 * half + 1), "same") > 0
+        part = smooth(near.astype(float), max(1.0, half / 3))
+        out = np.where(near, y, out * (1 - part) + y * part)
+    return out
+
+
+def area_between(x, y, lo, hi):
+    """(area, position of the highest point, center of gravity, height) above a straight line between two angles; None if too few points"""
+    m = (x >= lo) & (x <= hi)
+    if m.sum() < 5:
+        return None
+    u, v = x[m], y[m]
+    e = max(1, len(u) // 20)
+    net = v - np.interp(u, [u[:e].mean(), u[-e:].mean()], [v[:e].mean(), v[-e:].mean()])
+    part = (net[1:] + net[:-1]) / 2 * np.diff(u)
+    area = float(part.sum())
+    j = int(np.argmax(net))
+    return area, float(u[j]), float((part * (u[1:] + u[:-1]) / 2).sum() / area) if area > 0 else float("nan"), float(net[j])
+
+
+def clear(y, k, j, half, side=3.0, lowest=0.0):
+    """How clearly the counts around point j exceed those on both sides, in standard deviations (Poisson statistics).
+    It also works for a handful of counts, where noise often looks like a small peak. lowest: the background is at least this high"""
+    n = len(y)
+    a, b = max(0, j - half), min(n, j + half + 1)
+    if a == 0 or b == n:                                        # the scan starts or ends here: a slope, or half a peak
+        return 0.0
+    w = int(np.ceil(side * half)) + 3
+    gap = half // 2 + 1
+    around = [v for v in (y[max(0, a - gap - w):max(0, a - gap)], y[b + gap:b + gap + w]) if len(v) > 2]
+    if not around:
+        return 0.0
+    m = sum(len(v) for v in around)
+    level = float(np.mean([np.mean(v) for v in around]))        # on a slope the mean of both sides is right
+    mu, got = max(max(level, lowest) * (b - a) / k, 0.3 * (b - a) / m), max(float(y[a:b].sum()) / k, 0.0)
+    if got <= mu:
+        return 0.0
+    z = np.sqrt(2 * (got * np.log(got / mu) - got + mu))
+    return float(z / np.sqrt(1 + (b - a) / m * min(1.0, 2 * mu / got)))         # the level is not known exactly either
+
+
 def find_peaks(x, y, base, limit):
     """[(position, height, width), ...] of everything that stands out of the noise, strongest first"""
     step, n = float(np.median(np.diff(x))), len(x)
@@ -325,8 +430,8 @@ def find_peaks(x, y, base, limit):
     floor = max(float(np.median(y)) * 0.02, float(y[y > 0].min()) if (y > 0).any() else 1)
     var = k * np.maximum(smooth(np.clip(y, 0, None), 2), floor)
     found = []
-    for s in (1.0, 2.5, 6, 14, 32):
-        if s * 12 > n:
+    for s in (1.0, 2.5, 6, 14, 32, 70):
+        if s * 12 > n or s * step > 0.8:
             break
         ys = smooth(net, s)
         snr = ys / np.sqrt(smooth(var, s) / (2 * np.sqrt(np.pi) * s))
@@ -347,6 +452,8 @@ def find_peaks(x, y, base, limit):
                 a -= 1
             while b < n - 1 and ys[b] > half:
                 b += 1
+            if clear(y, k, j, max(1, min(int(round((b - a) / 2)), int(3 * s) + 1))) < limit:
+                continue
             wide = (b - a) * step
             true = np.sqrt(max(wide ** 2 - (2.355 * s * step) ** 2, (1.5 * step) ** 2))
             found.append((float(snr[j]), float(x[j]), float(max(ys[j] * wide / true, ys[j])), float(true)))
@@ -425,29 +532,71 @@ def fit_peaks(x, y, starts, shape, k, lam=None, lam2=None):
         if m.sum() < 4 * len(g) + 3:
             continue
         found, curve = fit_group(x[m], y[m], g, shape, k, lam, lam2)
-        good = [p for p in found if not p.bad]
-        if len(good) < len(found):
-            if not good:
-                continue
-            found, curve = fit_group(x[m], y[m], [(p.x, p.height, p.fwhm) for p in good], shape, k, lam, lam2)
-        peaks += found
+        while any(p.bad for p in found) and len(g) > 1:              # leave out the least clear one and try again
+            def strength(p):
+                return p[1] * np.sqrt(p[2])
+            bad = [min(g, key=lambda s: abs(s[0] - p.x)) for p in found if p.bad]
+            g = [s for s in g if s is not min(bad, key=strength)]
+            found, curve = fit_group(x[m], y[m], g, shape, k, lam, lam2)
+        if found[0].bad and g[0][2] > 2.5:                            # a hump of the background
+            continue
+        if found[0].bad:                                             # a real peak that has no simple shape
+            x0, h, w = g[0]
+            x0 = float(np.clip(x0, x[m][0], x[m][-1]))
+            peaks.append(Peak(x0, h, w, float(1.06 * h * w), 0.0, read_off=True))
+            continue
+        peaks += [p for p in found if x[m][0] + step < p.x < x[m][-1] - step]
         fine = np.linspace(x[m][0], x[m][-1], max(300, int(m.sum())))
         curves.append((fine, curve(fine)))
     return peaks, curves
 
 
-def process_xrd(scan, x, y, unit, lam, opt, add=(), hide=()):
+def shoulders(x, y, peaks, fits, k, limit):
+    """Broad peaks that hide in the side of a stronger one: they have no maximum of their own"""
+    step = float(np.median(np.diff(x)))
+    out = []
+    for a, b in fits:
+        own = [p for p in peaks if a[0] <= p.x <= a[-1] and not p.read_off]
+        if not own:
+            continue
+        p = max(own, key=lambda p: p.height)
+        if p.fwhm < 8 * step or p.fwhm < 0.12:                          # substrate peaks: their feet are no peaks
+            continue
+        near = np.abs(x - p.x) < 7 * p.fwhm
+        model = sum(q.height * profile(x, q.x, q.fwhm, min(q.eta, 0.6)) for q in own)
+        level = float(np.percentile(y[near], 10))
+        rest = smooth(y - model - level, max(2.0, 0.25 * p.fwhm / step))
+        rest[~near] = -np.inf
+        for q in own:
+            rest[np.abs(x - q.x) < 0.9 * q.fwhm] = -np.inf
+        j = int(np.argmax(rest))
+        if not 0.05 * p.height < rest[j] < p.height:
+            continue
+        u, v = j, j
+        while u > 0 and rest[u] > rest[j] / 2:
+            u -= 1
+        while v < len(x) - 1 and rest[v] > rest[j] / 2:
+            v += 1
+        noise = np.sqrt(k * max(float(np.mean(y[u:v + 1])), 1e-9) / max(v - u, 1))
+        if rest[j] > 2 * limit * noise and (v - u) * step > 0.5 * p.fwhm:
+            out.append((float(x[j]), float(rest[j]), max(float((v - u) * step), p.fwhm)))
+    return out
+
+
+def process_xrd(scan, x, y, unit, lam, opt, add=(), hide=(), raw=None):
     r = Result("XRD", "2T", x, y, unit, lam)
     step = float(np.median(np.diff(x)))
     base = np.minimum(background(y, 1.5 / step), np.maximum(y, 0) + 1e9)
-    k = noise_level(y)
+    raw = y if raw is None else raw              # peaks are always searched in the measured points: smoothed noise looks like peaks
+    raw_base = np.minimum(background(raw, 1.5 / step), np.maximum(raw, 0) + 1e9)
+    k = noise_level(raw)
     if opt.align:
         m = np.abs(x - opt.align) < 0.8
         if m.sum() > 10:
-            net = (y - base) * m
+            net = (raw - raw_base) * m
             i = int(np.argmax(net))
             near = np.abs(x - x[i]) < 0.8
-            found = [p for p in find_peaks(x[near], y[near], base[near], 5) if abs(p[0] - x[i]) < 0.1 + p[2]] if net[i] > 0 else []
+            found = [p for p in find_peaks(x[near], raw[near], raw_base[near], 5) if abs(p[0] - x[i]) < 0.1 + p[2]] if net[i] > 0 else []
             if found:
                 fitted, _ = fit_peaks(x[near], y[near], found[:1], opt.shape, k)
                 if fitted:
@@ -457,7 +606,7 @@ def process_xrd(scan, x, y, unit, lam, opt, add=(), hide=()):
                     r.notes.append(f"Moved by {shift:+.4f}° so that the peak near {opt.align:g}° sits exactly there.")
         if "shift" not in r.params:
             r.notes.append(f"No peak within 0.8° of {opt.align:g}°, so this scan was not moved.")
-    starts = find_peaks(x, y, base, opt.limit)[:40]
+    starts = find_peaks(x, raw, raw_base, opt.limit)[:40]
     for v in add:                                # chosen by hand
         i = int(np.argmin(np.abs(x - v)))
         if all(abs(v - p[0]) > 0.5 * p[2] for p in starts):
@@ -466,6 +615,14 @@ def process_xrd(scan, x, y, unit, lam, opt, add=(), hide=()):
     starts = [p for p in starts if all(abs(v - p[0]) > max(0.6 * p[2], 2 * step) for v in hide)]
     lam2 = (scan.lam2 or lam * 1.00248) if opt.ka2 else None
     r.peaks, r.fits = fit_peaks(x, y, starts, opt.shape, k, lam, lam2)
+    more = [s for s in shoulders(x, raw, r.peaks, r.fits, k, opt.limit) if all(abs(v - s[0]) > 0.6 * s[2] for v in hide)]
+    if more:
+        peaks, fits = fit_peaks(x, y, starts + more, opt.shape, k, lam, lam2)
+        kept = all(any(abs(p.x - q.x) < 0.5 * q.fwhm for p in peaks if not p.read_off) for q in r.peaks if not q.read_off)
+        real = [p for s in more for p in peaks if abs(p.x - s[0]) < 0.7 * s[2] and p.fwhm < 4 * s[2] and p.height > 0.03 * max(
+            (q.height for q in r.peaks if abs(q.x - p.x) < 7 * q.fwhm + p.fwhm), default=0)] if kept else []
+        if len(real) >= len(more):
+            r.peaks, r.fits = peaks, fits
     r.peaks.sort(key=lambda p: p.x)
     for p in r.peaks:
         p.d = d_of(p.x, lam)
@@ -473,16 +630,18 @@ def process_xrd(scan, x, y, unit, lam, opt, add=(), hide=()):
         p.size = 0.9 * lam / 10 / (np.radians(wide) * np.cos(np.radians(p.x / 2))) if wide > 0.05 * p.fwhm else float("nan")
         if p.size > 300:                         # far beyond what the Scherrer equation can tell, for example a substrate
             p.size = float("nan")
-        near = [(p.x - angle_of(d, lam), text) for text, d in opt.refs if abs(p.x - angle_of(d, lam)) < 1]
-        if near:
-            off, text = min(near, key=lambda v: abs(v[0]))
-            p.ref = f"{text} ({off:+.2f}°)"
+    for i, (text, d, off) in match_lines(r.peaks, opt.refs, lam, opt.ref_near).items():
+        r.peaks[i].ref = f"{text} ({off:+.2f}°)"
+        r.lines.append((text, d))
+    off = [f"{p.x:.2f}°" for p in r.peaks if p.read_off]
+    if off:
+        r.notes.append(f"No good fit for the peak at {', '.join(off)}: position and width are read off the curve.")
     if opt.background:
         r.y = y - base
         r.fits = [(a, b - np.interp(a, x, base)) for a, b in r.fits]
     r.params["base"] = base
     if not r.peaks:
-        r.notes.append("No peaks above the noise. Lower “Smallest peak”, or double-click a peak in the plot.")
+        r.notes.append("No peaks above the noise. Choose a higher peak sensitivity, or double-click a peak in the plot.")
     return r
 
 
@@ -580,6 +739,7 @@ def process_xrr(scan, x, y, unit, lam, opt):
         rest = level - T @ c
         spread = 1.4826 * np.median(np.abs(rest)) or 1
         w = weight / (1 + (rest / (4 * spread)) ** 2)
+    r.params["fringes"] = x[m][keep], rest.copy()              # log₁₀ of I·q⁴ without the slow fall: only the fringes
     span = s[-1] - s[0]
     ds = float(np.max(np.diff(s)[len(s) // 4:])) if len(s) > 8 else span
     win = 0.5 * (1 + np.cos(np.pi * u)) * weight * np.gradient(s)         # Hann window; even steps in 2θ are not even in s
@@ -618,6 +778,8 @@ def process_xrr(scan, x, y, unit, lam, opt):
         if exact:
             r.minima = exact[1]
             good = [exact[0]] + [g for g in good[1:] if abs(g - exact[0]) > 1.7 * res]
+            if len(exact[1]) > 4:                    # deep fringes are not sine waves: their spectrum has overtones at 2 and 3 times the thickness
+                good = good[:1] + [g for g in good[1:] if min(abs(g / good[0] - n) for n in (2, 3)) > 0.03]
             r.notes.append(f"Thickness 1 is from {len(exact[1])} regularly spaced fringe minima.")
     if not good and opt.r_max == 0:                         # two or three broad fringes of a very thin film
         n = (x >= a0) & (x <= last)
@@ -647,112 +809,38 @@ def process_xrr(scan, x, y, unit, lam, opt):
 
 
 # --------------------------------------------------------------------------
-# Rocking curves
+# Everything for one scan
 # --------------------------------------------------------------------------
-def process_rc(scan, x, y, unit, lam, opt):
-    r = Result("RC", scan.axis if scan.axis in ("PHI", "CHI") else "OM", x, y, unit, lam)
-    nan = float("nan")
-    r.params = dict(center=nan, fwhm=nan, arcsec=nan, direct=nan, height=nan, eta=nan, r2=nan, gauss=nan, gauss_r2=nan)
-    n, k, step = len(x), noise_level(y), float(np.median(np.diff(x)))
-    s = 1.0
-    for s in (0.28, 1.0, 2.0, 4.0, 8.0, 16.0):               # smooth only as much as the noise needs. 0.28 = not at all
-        ys = smooth(y, min(s, n / 12)) if s > 0.5 else y
-        if ys.max() - ys.min() > 25 * np.sqrt(k * max(ys.max(), 1e-12) / (3.54 * s)):
-            break
-    edge = max(2, n // 25)
-    left, right = float(np.median(y[:edge])), float(np.median(y[-edge:]))
-    base = np.interp(x, [x[0], x[-1]], [left, right])
-    net = ys - base
-    s = max(s, np.count_nonzero(net > net.max() / 2) / 15)   # a wide peak bears more smoothing without getting wider
-    if s > 0.5:
-        ys = smooth(y, min(s, n / 12))
-        net = ys - base
-    i = int(np.argmax(net))
-    height = float(net[i])
-    if height <= 6 * np.sqrt(k * max(float(np.median(y)), 1e-12) / (3.54 * s)) or i < 2 or i > n - 3:
-        r.notes.append("No peak found in this rocking curve.")
-        return r
-
-    def crossing(way):
-        j = i
-        while 0 < j < n - 1 and net[j] > height / 2:
-            j += way
-        if net[j] > height / 2:
-            return nan
-        return float(np.interp(height / 2, [net[j], net[j - way]], [x[j], x[j - way]]))
-    a, b = crossing(-1), crossing(1)
-    wide = b - a if a == a and b == b else 0.5 * (x[-1] - x[0])
-    r.params["direct"] = b - a
-    first = (float(x[i]), height, max(wide, 2 * step))
-    fine = np.linspace(x[0], x[-1], max(3000, n))
-    total = float(np.sum((y - y.mean()) ** 2)) or 1.0
-
-    def quality(curve):
-        return 1 - float(np.sum((y - curve(x)) ** 2)) / total
-    gauss, bell = fit_group(x, y, [first], "g", k, level=True)
-    r.params.update(gauss=gauss[0].fwhm, gauss_r2=quality(bell))
-    r.gauss = fine, bell(fine)
-    peaks, curve = min((fit_group(x, y, [(gauss[0].x, gauss[0].height, w)], opt.shape, k, level=True) for w in (gauss[0].fwhm, 0.3 * gauss[0].fwhm)),
-                       key=lambda f: -quality(f[1]))
-    r.fits = [(fine, curve(fine))]
-    if opt.rc_peaks == 2:
-        best = None
-        for part in (0.08, 0.25):                            # the second peak starts where the first one misses most
-            rest = smooth(y - bell(x), max(0.6, part * gauss[0].fwhm / step / 5))
-            j = int(np.argmax(rest))
-            starts = [(gauss[0].x, gauss[0].height * 0.8, gauss[0].fwhm * 1.1),
-                      (float(x[j]), float(max(rest[j], 0.05 * height)), max(part * gauss[0].fwhm, 2 * step))]
-            two, curve2 = fit_group(x, y, starts, opt.shape, k, level=True)
-            clear = all(q.height * np.sqrt(max(q.fwhm / step, 1)) > 5 * np.sqrt(k * max(float(np.interp(q.x, x, ys)), 1e-12)) for q in two)
-            if clear and not any(q.bad for q in two) and (best is None or quality(curve2) > quality(best[1])):
-                best = two, curve2
-        if best and quality(best[1]) > quality(curve):
-            peaks, curve = sorted(best[0], key=lambda q: -q.area), best[1]
-            r.fits = [(fine, curve(fine))]
-            for q in peaks:                                  # each part alone, on the background
-                level = curve(fine) - sum(t.height * profile(fine, t.x, t.fwhm, t.eta) for t in peaks)
-                r.parts.append((fine, level + q.height * profile(fine, q.x, q.fwhm, q.eta)))
-        else:
-            r.notes.append("No second peak was found in this rocking curve.")
-    r.params["r2"] = quality(curve)
-    p = peaks[0]
-    r.peaks = peaks
-    r.params.update(center=p.x, fwhm=p.fwhm, arcsec=p.fwhm * 3600, height=p.height, eta=100 * p.eta)
-    ends = (x[-1] - x[0]) / p.fwhm
-    if len(peaks) == 1:
-        rest = smooth(y - curve(x), 1.5)
-        j = int(np.argmax(rest))
-        if rest[j] > max(0.15 * p.height, 8 * np.sqrt(k * max(y[j], 1) / 5)) and "“Two" not in "".join(r.notes):
-            r.notes.append(f"There is an additional peak near {x[j]:.2f}°. Choose “Two peaks” on the left to fit it separately.")
-    if ends < 3 or p.x - x[0] < p.fwhm or x[-1] - p.x < p.fwhm:
-        r.notes.append(f"The scan is only {ends:.1f} times as wide as the peak, so the background and the FWHM are not reliable. "
-                       "Scan at least 4 times the FWHM.")
-    if p.fwhm < 4 * step:
-        r.notes.append(f"Only {p.fwhm / step:.1f} points across the FWHM. Use smaller steps.")
-    direct = r.params["direct"]
-    if len(peaks) == 1 and "“Two" not in "".join(r.notes) and direct == direct and abs(direct - p.fwhm) > max(0.12 * p.fwhm, 1.5 * step):
-        r.notes.append("The two FWHM values do not agree: the curve does not have the shape of a single peak. "
-                       "If it has a narrow peak on a broad one, choose “Two peaks” on the left.")
-    return r
-
-
-def process(scan, kind=None, lam=None, opt=None, add=(), hide=()):
-    """Everything XView calculates for one scan. lam in Å"""
+def process(scan, kind=None, lam=None, opt=None, add=(), hide=(), setup=None):
+    """Everything XView calculates for one scan. lam in Å. setup: fixed values and limits of a rocking curve fit"""
     opt, kind = opt or Options(), kind or scan.kind
     lam = lam or scan.lam or CU_KA1
     x, y, unit = np.array(scan.x, float), np.array(scan.y, float), scan.unit
     if opt.cps and unit == "counts" and scan.time is not None:
         y, unit = y / scan.time, "cps"
+    how, raw = opt.smooth.get(kind) or Smoothing(), y
+    soft = smoothed(y, how) if how.method else None
+    if soft is not None and how.fit:
+        y = soft
     if kind == "RC":
-        r = process_rc(scan, x, y, unit, lam, opt)
+        from xv_rocking import process_rc
+        r = process_rc(scan, x, y, unit, lam, opt, setup, raw)
+    elif kind == "PHI":
+        from xv_phi import process_phi
+        r = process_phi(scan, x, y, unit, lam, opt, raw)
     elif kind == "XRR":
         r = process_xrr(scan, x, y, unit, lam, opt)
     else:
-        r = process_xrd(scan, x, y, unit, lam, opt, add, hide)
+        r = process_xrd(scan, x, y, unit, lam, opt, add, hide, raw)
+    if soft is not None:
+        base = r.params.get("base", 0) if opt.background and kind == "XRD" else 0
+        r.y, r.smooth = raw - base, soft - base
+        if how.fit:
+            r.notes.append("Calculated from smoothed data: the widths can be larger than the real ones.")
     r.notes = [*scan.notes, *r.notes]
     if opt.cps and scan.unit == "counts" and scan.time is None:
         r.notes.append("The file does not give the time per point, so the counts are shown.")
-    if y.max() > 20 and np.count_nonzero(y == y.max()) > 5 and y.max() > 50 * max(np.median(y), 1e-9):
+    if raw.max() > 20 and np.count_nonzero(raw == raw.max()) > 5 and raw.max() > 50 * max(np.median(raw), 1e-9):
         r.notes.append("The highest value repeats, so the detector may have been saturated.")
     return r
 
@@ -761,29 +849,32 @@ def process(scan, kind=None, lam=None, opt=None, add=(), hide=()):
 # Results tables
 # --------------------------------------------------------------------------
 def table_columns(kind):
-    return {"XRD": PEAK_COLUMNS, "XRR": XRR_COLUMNS, "RC": RC_COLUMNS}[kind]
+    return {"XRD": PEAK_COLUMNS, "XRR": XRR_COLUMNS, "RC": RC_COLUMNS, "PHI": PHI_COLUMNS}[kind]
 
 
 def table_rows(result):
-    """Values in the order of table_columns: one row per peak for XRD, one row for the others"""
+    """Values in the order of table_columns: one row per peak for XRD and phi scans, one row for the others"""
     if result.kind == "XRD":
         return [[getattr(p, k) for k, *_ in PEAK_COLUMNS] for p in result.peaks]
+    if result.kind == "PHI":
+        return result.params["rows"]
     if result.kind == "RC" and len(result.peaks) == 2:
         nan = float("nan")
-        return [[p.x, p.fwhm, p.fwhm * 3600, nan, p.height, 100 * p.eta, result.params["r2"], nan, nan] for p in result.peaks]
+        return [[result.params["func"], p.x, p.fwhm, p.fwhm * 3600, nan, p.height, 100 * p.eta, result.params["r2"], nan, nan] for p in result.peaks]
     return [[result.params[k] for k, *_ in table_columns(result.kind)]]
 
 
 def save_table(kind, items, path):
-    """items: [(scan, result), ...] of one kind"""
+    """items: [(name, scan, result), ...] of one kind"""
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         cols = table_columns(kind)
+        angle = {"XRD": "2θ", "RC": "Center", "PHI": "φ"}.get(kind)
         w.writerow(["Measurement"] + [a.replace("\n", " ") + (f" ({u})" if u else "") for _, a, u in cols]
-                   + (["2θ error (°)", "FWHM error (°)"] if kind != "XRR" else []) + ["Wavelength (Å)", "File", "Notes"])
-        for s, r in items:
+                   + ([f"{angle} error (°)", "FWHM error (°)"] if angle else []) + ["Wavelength (Å)", "File", "Notes"])
+        for name, s, r in items:
             rows = table_rows(r)
             for i, row in enumerate(rows):
-                more = [] if kind == "XRR" else [r.peaks[i].x_err, r.peaks[i].fwhm_err] if i < len(r.peaks) else ["", ""]
-                w.writerow([s.label] + ["" if isinstance(v, float) and v != v else f"{v:.7g}" if isinstance(v, float) else v for v in row + more]
+                more = [] if not angle else [r.peaks[i].x_err, r.peaks[i].fwhm_err] if i < len(r.peaks) else ["", ""]
+                w.writerow([name] + ["" if isinstance(v, float) and v != v else f"{v:.7g}" if isinstance(v, float) else v for v in row + more]
                            + [f"{r.lam:.6g}", s.path.name, " ".join(r.notes)])
