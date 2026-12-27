@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Makes ../XView_Manual.pdf from manual.html, with fresh pictures of made-up curves, and the pictures of the README.
 Needs weasyprint and the font Inter. Run it on Linux:  python manual/make_manual.py"""
+import base64
+import html
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -14,9 +19,10 @@ TMP = Path(tempfile.mkdtemp(prefix="xview_manual"))
 (TMP / "screen.json").write_text(json.dumps({"screens": [{"name": "a", "x": 0, "y": 0, "width": 1920, "height": 1200, "logicalDpi": 96,
                                                           "logicalBaseDpi": 96, "dpr": 1}]}))
 os.environ.update(QT_QPA_PLATFORM=f"offscreen:configfile={TMP / 'screen.json'}", QT_SCALE_FACTOR="2")
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 import app as A      # noqa: E402
-import xv_synthetic      # noqa: E402
+import made_up      # noqa: E402
+import numpy as np      # noqa: E402
 from PySide6.QtCore import QPoint, QRect, QSettings      # noqa: E402
 
 IMG = HERE / "img"
@@ -28,7 +34,23 @@ q.setPalette(A.light_palette())
 q.setStyleSheet(A.QSS)
 data = TMP / "Data"
 data.mkdir()
-files = {p.stem: p for p in xv_synthetic.write(data)}
+files = {p.stem: p for p in made_up.write(data)}
+
+
+def cif(name, cell, ops, atoms):
+    """A CIF file for the pictures only. It is deleted afterwards"""
+    p = data / f"{name}.cif"
+    p.write_text(f"data_{name}\n_chemical_formula_sum '{name}'\n" + "".join(f"_cell_{k} {v}\n" for k, v in zip(
+        ("length_a", "length_b", "length_c", "angle_alpha", "angle_beta", "angle_gamma"), cell)) + "loop_\n_symmetry_equiv_pos_as_xyz\n"
+        + "".join(f"'{o}'\n" for o in ops) + "loop_\n_atom_site_label\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_B_iso_or_equiv\n"
+        + "".join(" ".join(map(str, a)) + " 0.5\n" for a in atoms), encoding="utf-8")
+    return p
+
+
+half = ("x,y,z", "x,y+1/2,z+1/2", "x+1/2,y,z+1/2", "x+1/2,y+1/2,z")
+cifs = [cif("ZnO", (3.2498, 3.2498, 5.2066, 90, 90, 120), ("x,y,z", "-y,x-y,z", "-x+y,-x,z", "-x,-y,z+1/2", "y,-x+y,z+1/2", "x-y,x,z+1/2"),
+            (("Zn", 0.33333, 0.66667, 0), ("O", 0.33333, 0.66667, 0.3821))),
+        cif("MgO", (4.2112, 4.2112, 4.2112, 90, 90, 90), half, (("Mg", 0, 0, 0), ("O", 0.5, 0.5, 0.5)))]
 
 
 def go():
@@ -134,6 +156,37 @@ for name, cls in (("peaks", A.PeaksPanel), ("smooth", A.SmoothPanel), ("type", A
     save(name, p)
     p.close()
 
+win.files.selectRow(0)
+refs, win.materials = win.materials, []
+win.recalculate()
+win.add_cifs(cifs, remember=False)
+p = win.panels[A.CifPanel]
+p.resize(820, 700)
+for k, surface in ((1, "100"), (0, "001")):
+    p.list.setCurrentCell(k, 0)
+    p.film.setChecked(True)
+    p.plane.setText(surface)
+    p.changed()
+    go()
+win.files.selectRow(1)
+p.fit()
+go()
+save("cif", p)
+p.close()
+top("cif_plot", win)
+win.phases = []
+win.materials = refs
+win.recalculate()
+x = np.arange(-0.8, -0.4, 0.005)
+rng = np.random.default_rng(5)
+z = data / "Zscan_1.txt"
+z.write_text("Z (mm)\tIntensity\n" + "".join(f"{a:.4f}\t{b}\n" for a, b in zip(x, rng.poisson(8.3e4 * (1 - A.xz.step(x, -0.587, 0.103, 0.011)) + 4))))
+win.add_files([z], remember=False)
+p = win.panels[A.ZPanel]
+p.resize(680, 560)
+save("zscan", p)
+p.close()
+
 i = next(i for i, e in enumerate(win.entries) if e.kind == "RC")
 win.files.selectRow(i)
 right("rocking", win)
@@ -150,6 +203,15 @@ for e, text in zip(win.active_kind("PHI"), ("Layer A", "Layer B", "Substrate")):
     e.legend_text = text
 win.refresh_view()
 right("phi", win)
+field = win.plots["PHI"]
+t = next(t for t in field.fig.axes[0].texts if (t.get_gid() or "").startswith("name"))
+b = t.get_window_extent()
+field.edit_clicked(SimpleNamespace(dblclick=True, button=1, x=(b.x0 + b.x1) / 2, y=(b.y0 + b.y1) / 2))
+field.field.setText("My film (101)")
+go()
+save("edit", field.canvas, QRect(0, 0, field.canvas.width(), 190))
+field.field.deleteLater()
+field.field = None
 save("readme_phi", win)
 win.files.selectRow(0)
 d = A.ExportDialog(win, win.active(), win.current())
@@ -165,6 +227,7 @@ e = win.entries[2]
 win.files.selectRow(2)
 e.model = A.xm.new_model(["MgO", "ZnO", "Si (100)"], [32, 15])
 A.xm.start_values(e.model, e.scan.x, e.scan.y, e.lam)
+A.xm.set_beam(e.model, 0.03, 10)
 d = A.ModelDialog(win, e)
 d.resize(1400, 1000)
 d.show()
@@ -191,11 +254,25 @@ keys = "".join(f"<tr>{cell(i)}{cell(i + half)}</tr>" for i in range(half))
 win.close()
 
 from PIL import Image      # noqa: E402
+from matplotlib import rc_context      # noqa: E402
+from matplotlib.font_manager import FontProperties      # noqa: E402
+from matplotlib.mathtext import math_to_image      # noqa: E402
 import weasyprint      # noqa: E402
 for a, b in (("readme_xrd", "xrd"), ("model", "xrr"), ("readme_phi", "phi")):
     pic = Image.open(IMG / f"{a}.png").convert("RGB")
     pic.resize((1400, round(pic.height * 1400 / pic.width)), Image.LANCZOS).quantize(200).save(ROOT / "assets" / f"{b}.png", optimize=True)
 text = (HERE / "manual.html").read_text(encoding="utf-8").replace("{{VERSION}}", A.VERSION).replace("{{KEYS}}", keys)
+
+
+def equation(m):
+    """TeX as a drawing in the text"""
+    tex, b = html.unescape(m[1]), BytesIO()
+    with rc_context({"svg.fonttype": "path", "mathtext.fontset": "stix", "mathtext.default": "it"}):
+        math_to_image(f"${tex}$", b, prop=FontProperties(size=12.5, math_fontfamily="stix"), format="svg", color="#1D232B")
+    return f'<span class="tex"><img alt="equation" src="data:image/svg+xml;base64,{base64.b64encode(b.getvalue()).decode()}"></span>'
+
+
+text = re.sub(r"<eq>(.*?)</eq>", equation, text, flags=re.S)
 page = weasyprint.HTML(string=text, base_url=str(HERE) + "/").render(optimize_images=True)
 page.write_pdf(ROOT / "XView_Manual.pdf", optimize_images=True, dpi=170)
 print(len(page.pages), "pages")

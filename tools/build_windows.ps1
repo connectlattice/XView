@@ -25,8 +25,12 @@ Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
 
 Invoke-Checked "Collect licenses" { & $Python tools/third_party_notices.py }
 Invoke-Checked "Build the program" { & $Python -m PyInstaller --noconfirm --clean XView.spec }
-Start-Checked "Test the portable program" "dist\XView.exe" @("--selftest")
-Start-Checked "Test the program folder" "dist\XView_app\XView.exe" @("--selftest")
+# scans for the test only: calculated here, deleted at the end, never part of the program
+$data = Join-Path ([IO.Path]::GetTempPath()) "XView_test_scans"
+Invoke-Checked "Calculate scans for the test" { & $Python tests/made_up.py $data }
+$test = "--selftest", "`"$data`""
+Start-Checked "Test the portable program" "dist\XView.exe" $test
+Start-Checked "Test the program folder" "dist\XView_app\XView.exe" $test
 
 New-Item dist\release -ItemType Directory -Force | Out-Null
 Copy-Item dist\XView.exe "dist\release\XView_${version}_Portable.exe"
@@ -49,12 +53,13 @@ if ($TestInstaller) {
     if (-not (Test-Path "$before\XView.exe")) { throw "The first installation is missing." }
     Start-Checked "Install in another folder" "dist\release\XView_${version}_Setup.exe" ($quiet + "/CURRENTUSER" + "/DIR=`"$target`"")
     if (Test-Path "$before\XView.exe") { throw "Two versions are installed: the first one was not removed." }
-    Start-Checked "Test the installed program" "$target\XView.exe" @("--selftest")
+    Start-Checked "Test the installed program" "$target\XView.exe" $test
     Start-Checked "Uninstall" "$target\unins000.exe" $quiet
     for ($i = 0; $i -lt 30 -and (Test-Path "$target\XView.exe"); $i++) { Start-Sleep 1 }
     if (Test-Path "$target\XView.exe") { throw "Uninstalling left the program behind." }
 }
 
+Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
 $sums = Get-ChildItem dist\release\*.exe | ForEach-Object { (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name }
 $sums | Out-File dist\release\SHA256SUMS.txt -Encoding ascii
 $sums

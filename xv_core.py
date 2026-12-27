@@ -681,12 +681,16 @@ def process_xrr(scan, x, y, unit, lam, opt):
     nan = float("nan")
     r.params = dict(tc=nan, rho_e=nan, res=nan, t1=nan, t2=nan, t3=nan)
     k = noise_level(y)
+    start = f"The scan starts at 2θ = {x[0]:.2f}°"
+    advice = "Start the next one at 0.2 to 0.3°: the critical angle, and with it the density, needs the flat part before the fall."
     ys = smooth(np.clip(y, 0, None), 1)
     top = int(np.argmax(np.where(x < 5, ys, 0)))
     above = np.flatnonzero((ys >= ys[top] / 2) & (x < 5))          # the last point above half: a dip in the plateau does not count
     i = int(above[-1]) + 1 if len(above) else 0
     if not 0 < i < len(x) - 1 or x[top] <= 0:
         r.notes.append("The critical angle does not show: the intensity never falls to half of its maximum.")
+        if x[0] > 0.3:
+            r.notes.append(f"{start}. {advice}")
         return r
     height = ys[top]
     if q_of(x[i], lam) ** 2 / (16 * np.pi * R_E) < 0.42:
@@ -704,6 +708,8 @@ def process_xrr(scan, x, y, unit, lam, opt):
                 i, height, ys = int(after[-1]) + 1, s[j], s
     tc = float(np.interp(height / 2, [ys[i], ys[i - 1]], [x[i], x[i - 1]]))
     r.params["tc"] = tc
+    if x[0] > 0.3 and x[0] > 0.6 * tc:
+        r.notes.append(f"{start}, too close to the critical angle. {advice}")
     r.params["rho_e"] = float(electron_density(tc, lam))
     # part of the curve with fringes: from above the critical angle down to the background
     tail = float(np.mean(np.clip(y[-max(5, len(y) // 20):], 0, None)))
@@ -803,8 +809,6 @@ def process_xrr(scan, x, y, unit, lam, opt):
         r.notes.append("No clear thickness fringes.")
     elif len(good) > 1:
         r.notes.append("Several fringe periods. In a stack, some of them belong to sums of neighboring layers, not to single layers.")
-    if scan.x[0] > 0.6 * tc and scan.x[0] > 0.3:
-        r.notes.append("The scan starts close to the critical angle, so the critical angle is uncertain.")
     return r
 
 

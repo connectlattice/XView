@@ -22,6 +22,7 @@ Viridis, Plasma, Inferno and Magma were made by Nathaniel J. Smith, Stefan van d
 X-ray scattering factors
 ------------------------
 f1 and f2 of the elements: C. T. Chantler, NIST, taken from xraydb by M. Newville (MIT license).
+Change with the angle: D. Waasmaier and A. Kirfel, Acta Cryst. A 51, 416 (1995), taken from periodictable (public domain).
 """
 
 

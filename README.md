@@ -16,9 +16,11 @@ Analyze and plot XRD, XRR, rocking curves and phi scans.</p>
 - **XRR layer model:** fit of thickness, density and roughness of every layer, with density profile, comparison of models, and a report
 - **Rocking curves (ω, χ):** FWHM in degrees and arcsec with Gauss, Lorentz, Voigt, pseudo-Voigt, Pearson VII or an asymmetric peak, a ranking of these functions, and two peaks for a narrow peak on a broad one
 - **Phi scans:** the layers of an epitaxial stack below each other, symmetry, FWHM and in-plane rotation
+- **Compare with your own CIF files:** calculated peaks for powders and films, with the change of the lattice constants
 - **Smooth** noisy scans. The measured points are never changed
 - **Compare** many files with offset, normalization, color palettes and exact axis ranges
 - **Export** figures as TIFF, JPG or PNG up to 1000 dpi, PDF, SVG or PowerPoint, and clean data for Origin
+- **Open in Origin**: the visible plot as an editable graph in Origin 2021 or later, with its data in a workbook
 
 | XRR layer model | Phi scan |
 |---|---|

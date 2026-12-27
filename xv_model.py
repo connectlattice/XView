@@ -7,6 +7,7 @@ import csv
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from xv_core import ELEMENTS, R_E, critical_angle, least_squares, noise_level, parse_formula, smooth
+from xv_zscan import spill_angle
 
 # density of the bulk material in g/cm³
 DENSITIES = {
@@ -58,13 +60,16 @@ class Model:
     layers: list
     scale: Value                # intensity of total reflection
     background: Value
-    spill: Value                # 2θ below which the beam is wider than the sample, degrees
+    spill: Value                # 2θ up to which the beam is longer than the sample, degrees
     width: Value                # resolution, FWHM in 2θ, degrees
     zero: Value                 # shift of 2θ, degrees
     r_min: float = 0            # 2θ range of the fit
     r_max: float = 0
+    beam: float = 0             # height of the beam and length of the sample along the beam, mm; 0 = not given
+    length: float = 0
     chi: float = float("nan")   # mean deviation of the fit, 1 = as small as expected
     fitted: bool = False
+    checked: bool = False       # ± is the spread of several fits, not only the noise
     notes: list = field(default_factory=list)
 
     def values(self):
@@ -74,7 +79,7 @@ class Model:
             name = f"{layer.material} (substrate)" if i == n - 1 else f"{layer.material} (layer {i + 1})" if n > 2 else layer.material
             out += [(f"Thickness of {name}", layer.thickness)] if i < n - 1 else []
             out += [(f"Density of {name}", layer.density), (f"Roughness of {name}", layer.roughness)]
-        return out + [("Intensity", self.scale), ("Background", self.background), ("Beam wider than sample below", self.spill),
+        return out + [("Intensity", self.scale), ("Background", self.background), ("Beam longer than the sample up to", self.spill),
                       ("Resolution", self.width), ("2θ shift", self.zero)]
 
     def free(self):
@@ -293,7 +298,7 @@ def fit(problem, runs=3, seed=1, refine=False):
 def finish(pr, p, found):
     """Quality of the fit and notes about what cannot be trusted"""
     model = pr.model
-    model.chi, model.fitted, model.notes = float(np.sqrt(pr.cost(p[None])[0])), True, []
+    model.chi, model.fitted, model.checked, model.notes = float(np.sqrt(pr.cost(p[None])[0])), True, False, []
     names = [n for n, _ in model.values()]
     n = len(model.layers)
     physical = [c for c, i in enumerate(pr.free) if i < 3 * n - 1]
@@ -301,6 +306,9 @@ def finish(pr, p, found):
             and not ("Roughness" in names[pr.free[c]] and p[c] - pr.lo[c] < pr.hi[c] - p[c])]
     if edge:
         model.notes.append(f"At its limit: {', '.join(edge)}. Widen the limits if this makes sense, or change the model.")
+    first = model.layers[0]
+    if pr.x[0] > 0.3 and pr.x[0] > 0.9 * critical_angle(first.density.value, formula_of(first.material), pr.lam) and first.density.fit:
+        model.notes.append(f"The fit starts at 2θ = {pr.x[0]:.2f}°, where the critical angle does not show any more. The densities are not reliable.")
     if model.chi > 3:
         model.notes.append(f"The model does not describe the curve well (deviation {model.chi:.1f}). A layer may be missing, or a material is wrong.")
     if model.chi > 1.3 and not model.zero.fit:
@@ -327,6 +335,129 @@ def finish(pr, p, found):
 
 
 # --------------------------------------------------------------------------
+# How far can the result be trusted?
+# --------------------------------------------------------------------------
+OXIDES = {"Al": "Al2O3", "Ti": "TiO2", "Si": "SiO2", "Hf": "HfO2", "Zr": "ZrO2", "Ga": "Ga2O3", "In": "In2O3", "Zn": "ZnO", "Mg": "MgO", "Cr": "Cr2O3", "Ni": "NiO", "Cu": "CuO",
+          "Mo": "MoO3", "W": "WO3", "Ta": "Ta2O5", "Nb": "Nb2O5", "Ge": "GeO2", "Sc": "Sc2O3", "Fe": "Fe2O3", "Co": "CoO", "V": "V2O5", "Mn": "MnO2"}
+
+
+def surface_material(model):
+    """What probably covers the uppermost layer: its oxide, or for an oxide the same material, less dense. None if a thin layer is there already"""
+    top = model.layers[0]
+    if len(model.layers) > 2 and top.thickness.value < 5:
+        return None
+    parts = parse_formula(formula_of(top.material))
+    names = {a for a, _ in parts}
+    if "O" in names:
+        return top.material
+    metals = [(n, a) for a, n in parts if a in OXIDES]
+    return OXIDES[max(metals)[1]] if metals else "C"
+
+
+def with_surface(model, material):
+    """The same model with a thin layer on top"""
+    m = deepcopy(model)
+    rho = bulk_density(material) or m.layers[0].density.value
+    same = material == m.layers[0].material
+    m.layers.insert(0, Layer(material, Value(1.5, 0.0, 5.0), Value(round(0.8 * rho, 3), round(0.5 * rho, 3), round((0.85 if same else 1.05) * rho, 3)), Value(0.4, 0.0, 1.5)))
+    for v in m.layers[1:]:                                  # room for the changes that the new layer brings
+        if v is not m.layers[-1] and v.thickness.fit:
+            t = v.thickness
+            t.lo, t.hi = min(t.lo, max(0.0, t.value - 6)), max(t.hi, t.value + 6)
+    m.fitted, m.chi, m.notes = False, float("nan"), []
+    return m
+
+
+def check(model, x, y, lam):
+    """Generator: yields the part done, 0…1. Fits the curve again in other reasonable ways: other ranges, another zero of 2θ and a thin layer on the surface.
+    The ± of every value becomes the spread of the answers. Returns (sentences for the user, the model with a surface layer or None)."""
+    def refine(m):
+        try:
+            for _ in fit(Problem(m, x, y, lam), refine=True):
+                pass
+            return m
+        except ValueError:
+            return None
+    base = refine(deepcopy(model))
+    if base is None:
+        raise ValueError("The model cannot be fitted in this range.")
+    yield 0.05
+    n, span, others = len(base.layers), base.r_max - base.r_min, []              # others: (model, number of extra layers on top)
+    for change in ("0.85", "0.7", "start", "zero"):
+        m = deepcopy(base)
+        if change == "zero":
+            if m.zero.fit:
+                continue
+            m.zero = Value(m.zero.value, m.zero.value - 0.02, m.zero.value + 0.02, True)
+        elif change == "start":
+            m.r_min += 0.04 * span
+        else:
+            m.r_max = m.r_min + float(change) * span
+        if refine(m):
+            others.append((m, 0))
+        yield 0.05 + 0.03 * len(others)
+    said, covered, most, material = [], None, 0.0, surface_material(base)
+    top = base.layers[0]
+    if material and n > 1:
+        for t in (1.0, 2.0, 3.0):                               # how thick can the layer be before the fit gets worse?
+            if t > 0.3 * top.thickness.value or not top.thickness.fit:
+                break
+            m = with_surface(base, material)
+            m.layers[0].thickness = Value(t, t, t, False)
+            m.layers[1].thickness.value = top.thickness.value - t
+            if not refine(m) or m.chi > 1.1 * base.chi:
+                break
+            most = t
+            others.append((m, 1))
+            yield 0.18 + 0.04 * t
+        covered = with_surface(base, material)
+        for done, _ in fit(Problem(covered, x, y, lam), runs=2):
+            yield 0.3 + 0.69 * done
+        found = covered.layers[0].thickness.value
+        name = f"{material} surface layer" if material != top.material else f"less dense {material} surface layer"
+        both = covered.layers[1].thickness.value + found
+        if covered.chi < 0.7 * base.chi and 0.3 < found:
+            others.append((covered, 1))
+            said.append(f"The fit is clearly better with a {name} (deviation {covered.chi:.2f} instead of {base.chi:.2f}), so there probably is one. Its thickness, here "
+                        f"{found:.1f} nm, is only a rough value; reliable is the sum, {top.material} + surface layer = {both:.1f} nm. "
+                        "This model is in the list of kept models.")
+        elif most:
+            said.append(f"This curve cannot tell whether there is a thin surface layer: up to {most:g} nm of {material} fits as well. Reliable is the sum, "
+                        f"{top.material} + surface layer = {top.thickness.value:.1f} nm. {top.material} alone can be up to {most:g} nm thinner.")
+        else:
+            said.append(f"A {name} does not make the fit better.")
+            both = 0
+        if covered.chi > 0.97 * base.chi or both == 0:
+            covered = None                                      # nothing to choose from
+    for i, layer in enumerate(base.layers):
+        for part in ("thickness", "density", "roughness"):
+            v = getattr(layer, part)
+            if v.fit and v.hi > v.lo:
+                # what a surface layer takes from the uppermost film goes in one direction only: the sentence says it, not the ±
+                away = [abs(getattr(m.layers[i + k], part).value - v.value) for m, k in others if not (k and i == 0 and part == "thickness")]
+                v.err = float(max([v.err if v.err == v.err else 0.0, *away]))
+    base.checked = True
+    base.notes = [t for t in base.notes if "surface layer" not in t] + said
+    for k in vars(base):
+        setattr(model, k, getattr(base, k))
+    yield 1.0
+    return said, covered
+
+
+def compare_fringes(model, thickness, few=False):
+    """A sentence if the thickness from the distance of the fringes fits to no layer and no sum of neighboring layers of the model"""
+    t = [v.thickness.value for v in model.layers[:-1]]
+    if not (model.fitted and thickness and t):
+        return ""
+    sums = [sum(t[i:j]) for i in range(len(t)) for j in range(i + 1, len(t) + 1)]
+    first = thickness[0]
+    if min(abs(v - first) for v in sums) <= max((0.1 if few else 0.04) * first, 1.0 if few else 0.6):
+        return ""
+    return (f"The fringes alone give {first:.1f} nm, but no layer and no sum of neighboring layers in the model comes close ({', '.join(f'{v:.1f}' for v in sorted(sums))} nm). "
+            "Check the starting thicknesses, their limits and the layers.")
+
+
+# --------------------------------------------------------------------------
 # Making, saving and showing models
 # --------------------------------------------------------------------------
 def new_layer(material, thickness=10.0, substrate=False):
@@ -335,6 +466,18 @@ def new_layer(material, thickness=10.0, substrate=False):
     return Layer(material, Value(thickness, round(0.6 * thickness, 3), round(1.4 * thickness, 3), not substrate),
                  Value(rho, round(rho * (0.75 if known else 0.4), 3), round(rho * (1.1 if known else 2), 3), not substrate),
                  Value(0.3 if substrate else 0.5, 0.0, 1.5 if substrate else 3.0))
+
+
+def set_beam(model, beam, length):
+    """The angle up to which the beam is longer than the sample, from beam height and sample length in mm. A beam with sharp edges gives the value
+    itself, one with soft edges a value up to 28 % larger (A. Das et al., arXiv:1804.00839), so the fit may move it a little."""
+    known = model.beam > 0 and model.length > 0
+    model.beam, model.length = float(beam), float(length)
+    if beam > 0 and length > 0:
+        v = spill_angle(beam, length)
+        model.spill = Value(round(v, 3), round(0.95 * v, 3), round(min(1.3 * v, 180), 3), True)
+    elif known:
+        model.spill = Value(0.5, 0.0, 2.5)
 
 
 def start_values(model, scan_x, scan_y, lam, tc=float("nan"), r_min=0.0, r_max=0.0):

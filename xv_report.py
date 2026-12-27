@@ -13,7 +13,7 @@ import numpy as np
 
 import xv_plots as pp
 from xv_export import Picture, save_columns
-from xv_model import Problem, density_profile, model_rows, save_models, to_json
+from xv_model import compare_fringes, Problem, density_profile, model_rows, save_models, to_json
 
 STYLE = """
 body { font-family: "Segoe UI", Arial, sans-serif; color: #1E2329; max-width: 760px; margin: 24px auto; padding: 0 16px; font-size: 14px; }
@@ -51,7 +51,7 @@ def facts(scan, r, model, lam):
     s, z = model.spill.value, model.zero
     return [("Measured file", scan.path.name), ("Wavelength", f"{lam:.6g} Å"), ("Range of the fit", f"{model.r_min:g}° to {model.r_max:g}° in 2θ"),
             ("Deviation of the fit", f"{model.chi:.2f} (about 1 or less is good)" if model.fitted else "not fitted"),
-            ("Resolution (FWHM in 2θ)", f"{model.width.value:.3f}°"), ("Beam wider than the sample below", f"{s:.3f}° in 2θ"),
+            ("Resolution (FWHM in 2θ)", f"{model.width.value:.3f}°"), ("Beam longer than the sample up to", f"{s:.3f}° in 2θ"), *([("Sample length, beam height", f"{model.length:g} mm, {model.beam:g} mm")] if model.beam and model.length else []),
             ("2θ shift", f"{z.value:+.4f}°" + ("" if z.fit else " (fixed)"))]
 
 
@@ -149,8 +149,9 @@ def save_report(folder, name, scan, r, lam, app="XView", colors=None):
     title = f"XRR report: {name}"
     when = datetime.date.today().isoformat()
     info, rows = [*facts(scan, r, model, lam), ("Date of the report", when)], table_text(model)
-    notes = [*model.notes]
-    foot = f"Made with {app}. The number in brackets is the uncertainty of the last digits, from the counting noise only. The real one is larger."
+    other = compare_fringes(model, r.thickness, r.minima is None or len(r.minima) < 4)
+    notes = [*model.notes, *([other] if other else [])]
+    foot = f"Made with {app}. The number in brackets is the uncertainty of the last digits, {'from the spread of several fits with other ranges, 2θ zero and surface layer' if model.checked else 'from the counting noise only. The real one is larger'}."
     data = curves(scan, r, model, lam)
 
     def picture(n):

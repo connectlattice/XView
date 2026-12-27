@@ -12,15 +12,17 @@ import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+import made_up      # noqa: E402
 from xv_core import (CU_KA1, Options, angle_of, critical_angle, d_of, electron_density, mass_density, own_lines,      # noqa: E402
                      process, reference_lines, Smoothing, area_between)
+import xv_cif      # noqa: E402
 import xv_model as xm      # noqa: E402
 import xv_phi      # noqa: E402
 import xv_report      # noqa: E402
 import xv_rocking      # noqa: E402
-import xv_synthetic      # noqa: E402
-from xv_read import DataError, load_file      # noqa: E402
+import xv_zscan      # noqa: E402
+from xv_read import DataError, Scan, load_file      # noqa: E402
 
 X = 30 + np.arange(501) * 0.02
 Y = np.round(20 + 5000 * np.exp(-4 * np.log(2) * ((X - 36) / 0.3) ** 2))
@@ -29,7 +31,7 @@ Y = np.round(20 + 5000 * np.exp(-4 * np.log(2) * ((X - 36) / 0.3) ** 2))
 def demo(name):
     """A made-up curve, read back from a text file"""
     with tempfile.TemporaryDirectory() as d:
-        return next(load_file(p)[0] for p in xv_synthetic.write(d) if p.stem == name)
+        return next(load_file(p)[0] for p in made_up.write(d) if p.stem == name)
 
 
 class Reading(unittest.TestCase):
@@ -223,11 +225,125 @@ class Analysis(unittest.TestCase):
         with self.assertRaises(ValueError):
             xm.from_json("{}")
 
+    def test_check_of_a_model(self):
+        """A layer missing on top makes the film too thick. The check has to say so"""
+        rng, x = np.random.default_rng(4), np.arange(0.2, 5, 0.01)
+        y = rng.poisson(3e6 * made_up.reflectivity(x, [("MgO", 3.0, 2.5, 0.4), ("ZnO", 5.5, 30.0, 0.4)], ("Si", 2.329, 0.3)) + 3).astype(float)
+        model = xm.new_model(["ZnO", "Si (100)"], [31])
+        xm.start_values(model, x, y, CU_KA1)
+        for _ in xm.fit(xm.Problem(model, x, y, CU_KA1), runs=2):
+            pass
+        before, noise = model.layers[0].thickness.value, model.layers[0].density.err
+        steps = xm.check(model, x, y, CU_KA1)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as end:
+                said, covered = end.value
+                break
+        self.assertTrue(model.checked)
+        self.assertAlmostEqual(model.layers[0].thickness.value, before, 2)
+        self.assertGreater(model.layers[0].density.err, noise)
+        self.assertIn("surface layer", " ".join(said))
+        self.assertEqual(xm.compare_fringes(model, [before]), "")
+        self.assertIn("fringes alone", xm.compare_fringes(model, [before * 1.4]))
+        self.assertEqual(xm.surface_material(xm.new_model(["Ga0.4In0.6N", "Si"], [30])), "In2O3")
+
+    def test_late_start_of_a_scan(self):
+        x = np.arange(0.2, 5, 0.01)
+        y = 1e6 * made_up.reflectivity(x, [("ZnO", 5.5, 30.0, 0.4)], ("Si", 2.329, 0.3)) + 3
+        for first, late in ((0, False), (45, True)):
+            r = process(Scan(Path("a.txt"), "a", x[first:], y[first:]), kind="XRR", lam=CU_KA1)
+            self.assertEqual("Start the next one at" in " ".join(r.notes), late)
+
     def test_formulas(self):
         self.assertAlmostEqual(d_of(angle_of(2.491, CU_KA1), CU_KA1), 2.491, 9)
         tc = critical_angle(3.26, "AlN", CU_KA1)
         self.assertAlmostEqual(mass_density(electron_density(tc, CU_KA1), "AlN"), 3.26, 6)
         self.assertEqual([t for t, _ in own_lines("35.9 AlScN 002; 41.68 Al2O3 006")], ["AlScN 002", "Al2O3 006"])
+
+
+ROCK_SALT = [f"{s[0]}{p[0]}+{t[0]},{s[1]}{p[1]}+{t[1]},{s[2]}{p[2]}+{t[2]}" for p in ("xyz", "yzx", "zxy", "yxz", "xzy", "zyx")
+             for s in [(a, b, c) for a in ("", "-") for b in ("", "-") for c in ("", "-")] for t in ((0, 0, 0), (0, "1/2", "1/2"), ("1/2", 0, "1/2"), ("1/2", "1/2", 0))]
+
+
+def cif(a, sites, ops):
+    return ("data_x\n_cell_length_a %s(3)\n_cell_length_b %s\n_cell_length_c %s # Å\n_cell_angle_gamma 90.0\nloop_\n_symmetry_equiv_pos_as_xyz\n%s"
+            "loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_B_iso_or_equiv\n%s"
+            % (a, a, a, "".join(f"'{o}'\n" for o in ops), "".join(f"{s}\n" for s in sites)))
+
+
+class Crystals(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.file = Path(d.name) / "a.cif"
+        self.file.write_text(cif("4.2112", ("Mg1 Mg2+ 0 0 0 0.3", "O1 O2- .5 .5 .5 0.4"), ROCK_SALT), encoding="utf-8")
+
+    def test_powder(self):
+        c, = xv_cif.load_cif(self.file)
+        self.assertEqual((len(c.atoms), c.cell[0]), (8, 4.2112))
+        lines = xv_cif.powder(c, CU_KA1, 20, 80)
+        self.assertEqual([xv_cif.text_of(q.hkl[0]) for q in lines], ["111", "200", "220", "311", "222"])          # no mixed planes
+        for q, x, s in zip(lines, (36.94, 42.92, 62.30, 74.69, 78.63), (10, 100, 52, 4, 15)):                     # known pattern of MgO
+            self.assertAlmostEqual(q.two_theta, x, delta=0.02)
+            self.assertAlmostEqual(q.strength, s, delta=5)
+        self.assertEqual({xv_cif.text_of(h) for h in xv_cif.powder(c, CU_KA1, 90, 180)[0].hkl}, {"400"})
+
+    def test_film_and_fit(self):
+        c, = xv_cif.load_cif(self.file)
+        self.assertEqual([q.hkl[0] for q in xv_cif.film(c, CU_KA1, (1, 1, 1), 20, 90)], [(1, 1, 1), (2, 2, 2)])
+        self.assertAlmostEqual(xv_cif.film(c, CU_KA1, (0, 0, 1), 20, 90, 1.01)[0].d, 4.2112 * 1.01 / 2, 6)
+        real = xv_cif.Crystal(c.path, "", (4.25,) * 3 + (90,) * 3, c.atoms, turns=c.turns)
+        peaks = [(q.hkl[0], q.two_theta) for q in xv_cif.powder(real, CU_KA1, 20, 80)]
+        cell, _, fitted = xv_cif.fit_cell(c, peaks, CU_KA1)
+        self.assertAlmostEqual(cell[2], 4.25, 6)
+        self.assertEqual(xv_cif.planes("(0001)"), (0, 0, 1))
+        self.assertEqual(xv_cif.planes("1 1 -2 0"), (1, 1, 0))
+        self.assertIsNone(xv_cif.planes("film"))
+
+    def test_bad_files(self):
+        for text in ("hello", "data_x\n_cell_length_a 3\n", cif("4", ("Qq1 ? 0 0 0 1",), ["x,y,z"]), cif("4", ("Mg1 Mg 0 0 0 1",), ["x,y"])):
+            self.file.write_text(text, encoding="utf-8")
+            with self.assertRaises(DataError):
+                xv_cif.load_cif(self.file)
+
+    def test_z_scan(self):
+        rng, x = np.random.default_rng(1), np.arange(-1, 1.001, 0.01)
+        r = xv_zscan.analyze(x, rng.poisson(5e4 * (1 - xv_zscan.step(x, -0.6, 0.1, 0.01))))
+        self.assertEqual(r.kind, "stairs")
+        self.assertAlmostEqual(r.z, -0.6, delta=0.003)
+        self.assertAlmostEqual(r.height, 0.1, delta=0.006)
+        r = xv_zscan.analyze(x, rng.poisson(2000 * np.exp(-((x - 0.12) / 0.3) ** 4) + 20))
+        self.assertEqual(r.kind, "hill")
+        self.assertAlmostEqual(r.z, 0.12, delta=0.03)
+        self.assertAlmostEqual(xv_zscan.spill_angle(0.1, 10), 1.146, 3)
+
+    def test_z_scan_of_a_small_sample(self):
+        """Two falls: the sample covers half of the beam, the holder the rest. The first one counts, also when intensity comes back at the end"""
+        rng, x = np.random.default_rng(2), np.arange(-1, 1.001, 0.005)
+        step = xv_zscan.step
+        y = (3400 - 1700 * step(x, -0.5, 0.11, 0.012) + 500 * np.exp(-np.clip(-x, 0, 9) / 0.12) * step(x, -0.45, 0.1, 0.03)) * (1 - 0.95 * step(x, 0.12, 0.11, 0.015))
+        for back in (0, 1400):
+            r = xv_zscan.analyze(x, rng.poisson(y + back * step(x, 0.64, 0.1, 0.02)))
+            self.assertEqual(r.kind, "stairs")
+            self.assertAlmostEqual(r.z, -0.5, delta=0.006)
+            self.assertAlmostEqual(r.height, 0.11, delta=0.012)
+            self.assertIn("two steps", " ".join(r.notes))
+        r = xv_zscan.analyze(x, rng.poisson(y + 2800 * np.exp(-((x + 0.7) / 0.045) ** 2)))         # reflected beam before the fall
+        self.assertAlmostEqual(r.z, -0.5, delta=0.01)
+        self.assertNotEqual(r.height, r.height)
+        self.assertIn("peak before the fall", r.notes[0])
+
+    def test_beam_and_sample(self):
+        m = xm.new_model(["ZnO", "Si (100)"], [24])
+        xm.set_beam(m, 0.1, 5)
+        self.assertAlmostEqual(m.spill.value, 2.292, 3)
+        self.assertTrue(m.spill.lo < m.spill.value < m.spill.hi)
+        again = xm.from_json(xm.to_json(m))
+        self.assertEqual((again.beam, again.length), (0.1, 5))
+        xm.set_beam(m, 0.1, 0)
+        self.assertEqual(m.spill.hi, 2.5)
 
 
 class Program(unittest.TestCase):
@@ -243,8 +359,84 @@ class Program(unittest.TestCase):
 
     def test_everything(self):
         import subprocess
-        p = subprocess.run([sys.executable, str(ROOT / "app.py"), "--selftest"], capture_output=True, text=True, cwd=tempfile.gettempdir())
-        self.assertEqual(p.returncode, 0, p.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            made_up.write_all(Path(d) / "test scans")
+            for more in ([], [str(Path(d) / "test scans")]):
+                p = subprocess.run([sys.executable, str(ROOT / "app.py"), "--selftest", *more], capture_output=True, text=True, cwd=d)
+                log = Path(d) / "xview_selftest.log"
+                self.assertEqual(p.returncode, 0, log.read_text(encoding="utf-8") if log.exists() else p.stderr)
+
+
+class Origin(unittest.TestCase):
+    """The stand-in in pretend_origin.py plays the part of Origin"""
+    def send(self):
+        import pretend_origin
+        op = pretend_origin.load()
+        if op is None:
+            self.skipTest("originpro is not installed")
+        op.po.Attach()
+        import xv_origin
+        import xv_plots as pp
+        import xv_send
+        with tempfile.TemporaryDirectory() as d:
+            scans = [load_file(p)[0] for p in made_up.write(d) if p.stem in ("XRD_A", "XRD_B")]
+        items = [(f"Film_{{{i}}}", process(s)) for i, s in enumerate(scans, 1)]
+        return pretend_origin, xv_origin, pp, xv_send, op, items
+
+    def test_a_comparison_arrives_with_data_colors_names_and_ranges(self):
+        fake, xo, pp, xs, op, items = self.send()
+        view = pp.View("log", offset=2, refs=(("A 1", 2.6),), all_refs=True)
+        fig = pp.compare_figure(items, pp.Style(), view, [("#112233", "-"), ("#445566", "--")])
+        page = xo.describe(fig, "Films", "Plot", ["Film 1", "Film 2"])
+        out = xs.send({"name": "XView: Films", "pages": [page], "sheets": []}, op)
+        self.assertTrue(out["ok"], out["error"] + out["log"])
+        self.assertEqual(out["failed"], [], out["log"])
+        graph, layer = fake.APP.Pages[-1], fake.APP.Pages[-1].Layers[0]
+        self.assertAlmostEqual(graph.props["width"] / 600 * 25.4, 80, 3)
+        self.assertEqual(layer.props["y.type"], 2)
+        self.assertEqual(layer.props["y.showLabels"], 0)              # moved curves have no numbers
+        self.assertAlmostEqual(layer.props["x.from"], items[0][1].x[0], 6)
+        first = next(p for p in layer.DataPlots if int(p.props["color"]) == 0x1112233)
+        self.assertEqual(len(first.x), len(items[0][1].x))
+        self.assertEqual(next(p for p in layer.DataPlots if int(p.props["color"]) == 0x1445566).props["d"], 1)
+        texts = {t.name: t.Text for t in layer.GraphObjects}
+        self.assertEqual(texts["XB"], "2θ (°)")
+        rows = texts["Legend"].split("\n")
+        self.assertEqual([r.split(") ", 1)[1] for r in rows], ["Film\\-(1)", "Film\\-(2)"])
+        self.assertIs(layer.DataPlots[int(rows[0][3]) - 1], first)
+
+    def test_zoom_and_square_root_arrive(self):
+        fake, xo, pp, xs, op, items = self.send()
+        fig = pp.scan_figure(items[0][1], pp.Style(), pp.View("sqrt"))
+        page = xo.describe(fig, "Film", "Plot", ["Film"], [((33, 37), (0, 5000))])
+        out = xs.send({"name": "Film", "pages": [page], "sheets": []}, op)
+        self.assertEqual((out["ok"], out["failed"]), (True, []), out["log"])
+        layer = fake.APP.Pages[-1].Layers[0]
+        self.assertEqual([layer.props[k] for k in ("x.from", "x.to", "y.from", "y.to", "y.type")], [33, 37, 0, 5000, 11])
+        self.assertIsNone(layer.GraphObjects("Legend"))                    # one curve needs none
+        self.assertFalse([t for t in layer.GraphObjects if t.Text.startswith("42.")], "label outside the range")
+
+    def test_legend_and_labels_keep_apart(self):
+        import xv_plots as pp
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        with tempfile.TemporaryDirectory() as d:
+            scans = [load_file(p)[0] for p in made_up.write(d) if p.stem.startswith("XRD_")]
+        items = [(f"ZnO at {t} °C", process(s)) for t, s in zip((500, 600, 700), scans)]
+        for offset in (0, 3):
+            fig = pp.compare_figure(items, pp.Style(), pp.View("log", offset=offset, tags=True))
+            canvas, ax = FigureCanvasAgg(fig), fig.axes[0]
+            canvas.draw()
+            boxes = [t.get_window_extent(canvas.get_renderer()) for t in ax.texts]
+            self.assertGreater(len(boxes), 4)
+            legend = ax.get_legend().get_window_extent(canvas.get_renderer())
+            self.assertFalse(any(b.overlaps(legend) for b in boxes))
+
+    def test_an_old_or_missing_origin_gives_a_clear_reason(self):
+        fake, xo, pp, xs, op, items = self.send()
+        fake.APP.version = 9.6
+        self.assertIn("older than 2021", xs.send({"name": "", "pages": [], "sheets": []}, op)["error"])
+        if sys.platform != "win32":
+            self.assertIn("Windows", xs.send({"name": "", "pages": [], "sheets": []})["error"])
 
 
 if __name__ == "__main__":

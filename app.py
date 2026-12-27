@@ -3,30 +3,35 @@
 """XView (XRD, XRR, rocking curves, phi scans): desktop interface. Start with:  python app.py"""
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--origin":       # the helper that talks to Origin, see xv_send.py
+    import xv_send
+    sys.exit(xv_send.main(sys.argv[2]))
+
 import html
 import json
 import math
 import re
 import shutil
-import sys
 import tempfile
 import time
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QProcess, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPalette,
-                           QPixmap)
+                           QPixmap, QShortcut)
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxyFactory, QNetworkReply, QNetworkRequest, QSslSocket
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox, QProgressDialog, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMenuBar, QMessageBox, QProgressDialog, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
     QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QSplashScreen, QToolButton, QVBoxLayout, QWidget)
 
 APP = "XView"
-VERSION = "1.2"
+VERSION = "1.5"
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))    # also right inside the .exe
 STRIP = "#1B7F45"                      # green of the title strip
 LOGO = HERE / "assets" / "xview_logo.png"
@@ -79,14 +84,17 @@ import numpy as np
 
 import xv_colors as fc
 import xv_export as fx
+import xv_cif as xc
 import xv_model as xm
+import xv_origin as xo
 import xv_phi as xp
 import xv_plots as pp
 import xv_report as xr
 import xv_rocking as rc
+import xv_zscan as xz
 from xv_core import (CU_KA1, MATERIALS, OLD_NAMES, SHAPES, Options, Smoothing, angle_of, area_between, critical_angle, d_of, electron_density, mass_density, own_lines, parse_hkl, process,
                      q_of, reference_lines, save_table, spacing, table_columns, table_rows)
-from xv_read import KINDS, SUPPORTED, WAVELENGTHS, DataError, load_file
+from xv_read import KINDS, SUPPORTED, WAVELENGTHS, DataError, load_file, tube_slit
 
 COPYRIGHT = "Copyright (C) 2026 Shahbaz Afzal and the XView contributors"
 WEBSITE = "https://connectlattice.net"
@@ -698,15 +706,82 @@ class Plot(QWidget):
         lay.addLayout(self.top)
         self.second = QHBoxLayout()
         lay.addLayout(self.second)
+        self.field, self.over_text = None, False
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QScrollArea.NoFrame)
         self.scroll.setWidget(self.canvas)
         lay.addWidget(self.scroll, 1)
 
+    # ---- text that can be changed by a double-click ----------------------
+    def allow_edit(self, start):
+        """start(what, key) gives the present text for the field and the function that takes the new one"""
+        self.start_edit = start
+        self.canvas.mpl_connect("button_press_event", self.edit_clicked)
+        self.canvas.mpl_connect("motion_notify_event", self.show_hand)
+
+    def text_at(self, event):
+        """(what, key, text object) under the mouse: ("axis", "xrd_a", …) or ("name", number of the curve, …)"""
+        if self.fig.canvas.widgetlock.locked() or self.bar.mode or event.x is None:
+            return None
+        found = []
+        for ax in self.fig.axes:
+            names = getattr(ax, "fv_axes", {})
+            for which, t in (("x", ax.xaxis.label), ("y", ax.yaxis.label)):
+                if which in names and t.get_text():
+                    found.append(("axis", names[which][0], t))
+            if ax.get_legend() is not None:
+                found += [("name", i, t) for i, t in enumerate(ax.get_legend().get_texts())]
+            found += [(*t.get_gid().split(":"), t) for t in ax.texts if ":" in (t.get_gid() or "")]
+        found += [(*t.get_gid().split(":"), t) for t in self.fig.texts if ":" in (t.get_gid() or "")]
+        for what, key, t in found:
+            b = t.get_window_extent()
+            if t.get_visible() and b.x0 - 4 <= event.x <= b.x1 + 4 and b.y0 - 4 <= event.y <= b.y1 + 4:
+                return what, key, t
+        return None
+
+    def show_hand(self, event):
+        hit = event.button is None and self.text_at(event)
+        if bool(hit) != self.over_text:
+            self.over_text = bool(hit)
+            self.canvas.setCursor(Qt.IBeamCursor if hit else Qt.ArrowCursor)
+            self.canvas.setToolTip("Double-click to change this text" if hit else "")
+
+    def edit_clicked(self, event):
+        hit = event.dblclick and event.button == 1 and self.text_at(event)
+        if not hit:
+            return
+        what, key, t = hit
+        text, done = self.start_edit(what, key)
+        b, k = t.get_window_extent(), self.canvas.devicePixelRatioF() or 1
+        w = self.field = QLineEdit(text, self.canvas)
+        wide = int(max(200, w.fontMetrics().horizontalAdvance(text) + 50))
+        x = int((b.x0 + b.x1) / 2 / k - wide / 2)
+        y = int(self.canvas.height() - (b.y0 + b.y1) / 2 / k - 14)
+        w.setGeometry(max(2, min(x, self.canvas.width() - wide - 2)), max(2, min(y, self.canvas.height() - 30)), wide, 28)
+        w.setToolTip("Enter: take the text. Esc: leave it as it was. Empty: automatic text.\nH_{2}O gives a subscript, cm^{-1} a superscript.")
+        w.setPlaceholderText("automatic")
+
+        def finish(take):
+            if self.field is not w:
+                return
+            self.field = None
+            new = w.text().strip()
+            w.hide()
+            w.deleteLater()
+            if take and new != text:
+                QTimer.singleShot(0, lambda: done(new))
+        w.returnPressed.connect(lambda: finish(True))
+        w.editingFinished.connect(lambda: finish(True))
+        esc = QShortcut(QKeySequence(Qt.Key_Escape), w, context=Qt.WidgetShortcut)
+        esc.activated.connect(lambda: finish(False))
+        w.show()
+        w.selectAll()
+        w.setFocus()
+
     def redraw(self, draw, message="", min_height=0, logo=False):
         self.fig.clear()
-        self.fig.set_layout_engine("constrained" if draw else "none")          # nothing to arrange without axes
+        self.fig.set_layout_engine("constrained" if draw and not message else "none")          # nothing to arrange without axes
         self.canvas.setMinimumHeight(min_height)
         if logo and LOGO.exists():
             if Plot.logo is None:
@@ -855,6 +930,24 @@ class ModelDialog(QDialog):
 
         box = QGroupBox("Measurement and sample")
         g = QVBoxLayout(box)
+        h = QHBoxLayout()
+        self.setup = QComboBox()
+        self.setup.setToolTip("Saved beam heights, for example one for every slit of your diffractometer")
+        self.setup.activated.connect(self.setup_chosen)
+        self.beam, self.length = (QDoubleSpinBox(decimals=k, minimum=0, maximum=top, singleStep=d, suffix=" mm") for k, top, d in ((3, 20, 0.01), (2, 300, 1)))
+        for w, tip in ((self.beam, "Height of the X-ray beam at the sample: the slit on the tube side, or measured with a Z scan (Analysis → Z scan)"),
+                       (self.length, "Length of the sample along the beam")):
+            w.setSpecialValueText("not given")
+            w.setKeyboardTracking(False)
+            w.setToolTip(tip)
+            w.valueChanged.connect(self.beam_typed)
+        for t, w in (("Setup", self.setup), ("Beam height", self.beam), ("Sample length", self.length)):
+            h.addWidget(QLabel(t))
+            h.addWidget(w, 1 if w is self.setup else 0)
+        g.addLayout(h)
+        self.beam_note = QLabel(wordWrap=True)
+        self.beam_note.setStyleSheet("color:#5B6470")
+        g.addWidget(self.beam_note)
         self.more = QTableWidget(5, 3)
         self.more.setHorizontalHeaderLabels(["", "Value", "Limits"])
         self.more.verticalHeader().hide()
@@ -885,13 +978,17 @@ class ModelDialog(QDialog):
         self.b_refine = QPushButton("Refine")
         self.b_refine.setToolTip("Only least squares from the present values. Fast, for values that are already close.")
         self.b_refine.clicked.connect(lambda: self.start(refine=True))
+        self.b_check = QPushButton("Check model")
+        self.b_check.setToolTip("Fits the curve again with other ranges, another zero of 2θ and a thin layer on the surface.\n"
+                                "Shows how far the values can be trusted. The ± then holds this spread, not only the noise.")
+        self.b_check.clicked.connect(lambda: self.start(check=True))
         self.b_undo = QPushButton("Undo")
         self.b_undo.setToolTip("Back to the values before the last fit")
         self.b_undo.clicked.connect(self.undo)
         self.b_all = QPushButton("Fit all ticked")
         self.b_all.setToolTip("Fit every ticked XRR curve in the file list with these layers and limits")
         self.b_all.clicked.connect(self.start_all)
-        for b in (self.b_fit, self.b_refine, self.b_undo, self.b_all):
+        for b in (self.b_fit, self.b_refine, self.b_check, self.b_undo, self.b_all):
             h.addWidget(b)
         self.progress = QProgressBar(maximum=1000)
         self.progress.setTextVisible(False)
@@ -921,7 +1018,7 @@ class ModelDialog(QDialog):
         self.kept.setSelectionMode(QAbstractItemView.SingleSelection)
         self.kept.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.kept.horizontalHeader().setStretchLastSection(True)
-        self.kept.setColumnWidth(0, 100)
+        self.kept.setColumnWidth(0, 160)
         self.kept.setColumnWidth(1, 80)
         self.kept.setFixedHeight(118)
         self.kept.itemChanged.connect(lambda *_: None if self.filling else self.show_plot())
@@ -951,7 +1048,64 @@ class ModelDialog(QDialog):
         QVBoxLayout(self).addWidget(sp)
         self.timer = QTimer(self, interval=0)
         self.timer.timeout.connect(self.work)
+        self.fill_setups()
         self.show_entry(entry)
+
+    # ---- beam and sample --------------------------------------------------
+    def fill_setups(self):
+        old, self.filling = self.filling, True
+        self.setup.clear()
+        self.setup.addItem("(none)", None)
+        for name, v in self.win.setups().items():
+            self.setup.addItem(f"{name}: {v:g} mm", f"={name}")
+        self.setup.insertSeparator(self.setup.count())
+        self.setup.addItem("Save this beam height…", "save")
+        self.setup.addItem("Delete the chosen setup", "delete")
+        self.filling = old
+        if self.model is not None:
+            self.show_beam()
+
+    def setup_chosen(self, *_):
+        d = self.setup.currentData()
+        if d and d[0] == "=":
+            self.win.settings.setValue("setup", d[1:])
+            self.beam.setValue(self.win.setups().get(d[1:], 0))
+        elif d == "save":
+            if self.model.beam <= 0:
+                QMessageBox.information(self, APP, "Type the beam height first.")
+            else:
+                name, ok = QInputDialog.getText(self, "XRR setup", f"Name of the setup with a beam height of {self.model.beam:g} mm:")
+                if ok and name.strip():
+                    self.win.settings.setValue("setup", name.strip())
+                    self.win.save_setup(name.strip(), self.model.beam)
+        elif d == "delete" and (name := self.win.settings.value("setup", "")) in self.win.setups():
+            self.win.settings.setValue("setup", "")
+            self.win.save_setup(name, 0)
+        elif d is None:
+            self.win.settings.setValue("setup", "")
+        self.show_beam()
+
+    def beam_typed(self, *_):
+        if self.filling:
+            return
+        xm.set_beam(self.model, self.beam.value(), self.length.value())
+        self.changed()
+
+    def show_beam(self):
+        old, self.filling = self.filling, True
+        m, name = self.model, self.win.settings.value("setup", "")
+        self.beam.setValue(m.beam)
+        self.length.setValue(m.length)
+        fits = abs(self.win.setups().get(name, -1) - m.beam) < 1e-6
+        self.setup.setCurrentIndex(max(0, self.setup.findData(f"={name}")) if fits else 0)
+        slit, words = tube_slit(self.entry.scan.meta)
+        if m.beam and m.length:
+            words = (f"The beam is longer than the sample up to 2θ = {xz.spill_angle(m.beam, m.length):.3f}°. The fit may move this a little, because real beams have "
+                     "soft edges.") + (f" {words}" if slit and abs(slit - m.beam) > 1e-3 else "")
+        else:
+            words = "Type both to fix how much of the beam misses the sample at small angles. " + words
+        self.beam_note.setText(words)
+        self.filling = old
 
     # ---- which measurement ----------------------------------------------
     def show_entry(self, entry):
@@ -977,7 +1131,11 @@ class ModelDialog(QDialog):
                 old = xm.from_json(self.win.settings.value("xrr_model", "") or "")
             except ValueError:
                 old = None
+            if old:                                              # from another day: the beam may be the same, the sample is not
+                xm.set_beam(old, self.win.setups().get(self.win.settings.value("setup", ""), 0), 0)
         model = deepcopy(old) if old else xm.new_model(["AlN", "Sapphire (0006)"], thick[:1] or [30.0])
+        if not old:
+            model.beam = self.win.setups().get(self.win.settings.value("setup", ""), 0)
         if len(model.layers) == 2 and thick:
             t = round(thick[0], 1)
             model.layers[0].thickness = xm.Value(t, round(0.6 * t, 1), round(1.4 * t, 1), model.layers[0].thickness.fit)
@@ -1073,7 +1231,7 @@ class ModelDialog(QDialog):
         if enabled:
             a.setFlags(a.flags() | Qt.ItemIsUserCheckable)
             a.setCheckState(Qt.Checked if v.fit else Qt.Unchecked)
-            a.setToolTip(f"± {v.err:.2g}" if v.err == v.err else "")
+            a.setToolTip(f"± {v.err:.2g} ({'spread of several fits' if self.model.checked else 'noise only; Check model gives the real spread'})" if v.err == v.err else "")
             b.setForeground(QColor("#1E2329" if v.fit else "#A0A6AE"))
             b.setToolTip("For example: 5 – 20")
         else:
@@ -1103,8 +1261,8 @@ class ModelDialog(QDialog):
         m = self.model
         for i, (name, v, tip) in enumerate((
                 ("Intensity of total reflection", m.scale, ""), ("Background", m.background, ""),
-                ("Beam wider than the sample below 2θ (°)", m.spill, "At small angles part of the beam misses the sample, so the intensity rises first.\n"
-                                                                    "sin θ = beam height / sample length"),
+                ("Beam longer than the sample up to 2θ (°)", m.spill, "At small angles the spot of the beam is longer than the sample, and a part misses it.\n"
+                                                                     "sin θ = beam height / sample length. Type both above, and XView sets this value."),
                 ("Resolution, FWHM in 2θ (°)", m.width, "Blurs deep minima"),
                 ("2θ shift of the measurement (°)", m.zero, "Tick this if the critical angle of the curve and of the model do not fit together\n"
                                                            "although the substrate is right. Then keep the density of the substrate fixed."))):
@@ -1117,12 +1275,13 @@ class ModelDialog(QDialog):
             w.setValue(v)
         if select is not None:
             self.table.selectRow(select)
+        self.show_beam()
         self.filling = False
         self.show_plot()
 
     def changed(self, select=None):
         """The user changed the model."""
-        self.model.fitted, self.model.chi, self.model.notes = False, float("nan"), []
+        self.model.fitted, self.model.checked, self.model.chi, self.model.notes = False, False, float("nan"), []
         for _, v in self.model.values():
             v.err = float("nan")
         self.keep()
@@ -1194,19 +1353,31 @@ class ModelDialog(QDialog):
             self.changed()
 
     # ---- fit -------------------------------------------------------------
-    def start(self, refine=False):
+    def checking(self):
+        """The check as steps for work(). A model with a surface layer goes to the kept ones"""
+        steps = xm.check(self.model, self.entry.scan.x, self.entry.scan.y, self.entry.lam)
+        while True:
+            try:
+                yield next(steps), None
+            except StopIteration as end:
+                covered = end.value[1]
+                break
+        name = "with surface layer"
+        self.entry.kept[:] = [k for k in self.entry.kept if k[0] != name] + ([(name, covered)] if covered else [])
+
+    def start(self, refine=False, check=False):
         self.stop()
         self.before = deepcopy(self.model)
         try:
             self.problem = xm.Problem(self.model, self.entry.scan.x, self.entry.scan.y, self.entry.lam)
-            self.steps = xm.fit(self.problem, refine=refine)
+            self.steps = self.checking() if check else xm.fit(self.problem, refine=refine)
             next(self.steps)
         except (ValueError, StopIteration) as e:
             self.steps, self.queue = None, []
             if str(e):
                 QMessageBox.information(self, APP, str(e))
             return
-        for w in (self.table, self.more, self.r_min, self.r_max, self.which, self.b_refine, self.b_undo, self.b_all):
+        for w in (self.table, self.more, self.r_min, self.r_max, self.which, self.b_refine, self.b_check, self.b_undo, self.b_all):
             w.setEnabled(False)
         self.b_fit.setText("Stop")
         self.drawn = time.monotonic()
@@ -1223,7 +1394,7 @@ class ModelDialog(QDialog):
             self.finish()
             return
         self.progress.setValue(int(1000 * done))
-        if time.monotonic() - self.drawn > 0.7:
+        if best is not None and time.monotonic() - self.drawn > 0.7:
             self.problem.store(best)
             self.show_plot()
             self.drawn = time.monotonic()
@@ -1231,7 +1402,7 @@ class ModelDialog(QDialog):
     def finish(self):
         self.timer.stop()
         self.progress.setValue(0)
-        for w in (self.table, self.more, self.r_min, self.r_max, self.which, self.b_refine, self.b_undo, self.b_all):
+        for w in (self.table, self.more, self.r_min, self.r_max, self.which, self.b_refine, self.b_check, self.b_undo, self.b_all):
             w.setEnabled(True)
         self.b_fit.setText("Fit")
         self.keep()
@@ -1288,6 +1459,13 @@ class ModelDialog(QDialog):
         m, notes = self.model, list(self.model.notes)
         if m.fitted:
             notes.insert(0, f"Deviation of the fit: {m.chi:.2f} (about 1 or less is good).")
+            if m.checked:
+                notes.insert(1, "Values with the spread of several fits: " + "; ".join(
+                    f"{v.material} {v.thickness.value:.2f} ± {max(v.thickness.err, 0.01):.2f} nm, {v.density.value:.2f} ± {max(v.density.err, 0.01):.2f} g/cm³" for v in m.layers[:-1]
+                    if v.thickness.err == v.thickness.err and v.density.err == v.density.err) + ".")
+            r = self.entry.result
+            other = xm.compare_fringes(m, r.thickness, r.minima is None or len(r.minima) < 4) if r else ""
+            notes += [other] if other else []
         self.b_report.setEnabled(not self.steps)
         self.b_undo.setEnabled(self.before is not None and not self.steps)
         try:
@@ -1391,6 +1569,411 @@ class Panel(QDialog):
         self.sync()
         self.show()
         self.raise_()
+
+
+class Phase:
+    """A crystal structure that the user compares with the XRD scans"""
+    COLORS = ("#C2410C", "#6D28D9", "#0F766E", "#BE185D", "#854D0E", "#1D4ED8")
+
+    def __init__(self, crystal, color):
+        self.crystal, self.color, self.name = crystal, color, crystal.name
+        self.use, self.curve = True, False
+        self.film, self.plane = False, (0, 0, 1)
+        self.stretch = 1.0                              # film: spacing of the planes / spacing in the CIF
+        self.cell, self.sig, self.fitted = crystal.cell, None, ()
+        self.cache = {}
+
+    def lines(self, lam, lo, hi):
+        """Calculated reflections between two angles"""
+        key = lam, lo, hi, self.film, self.plane, self.stretch, self.cell
+        if key not in self.cache:
+            if len(self.cache) > 20:
+                self.cache.clear()
+            self.cache[key] = xc.film(self.crystal, lam, self.plane, lo, hi, self.stretch) if self.film else \
+                xc.powder(replace(self.crystal, cell=self.cell), lam, lo, hi)
+        return self.cache[key]
+
+
+class CifPanel(Panel):
+    """Compare XRD scans with crystal structures from the user's own CIF files"""
+    def __init__(self, win):
+        super().__init__(win, "Compare with CIF")
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint)
+        room = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(800, room.width() - 40), min(860, room.height() - 60))
+        self.body.addWidget(QLabel("Open your own CIF files. XView calculates their pattern and draws it below the XRD scans. It does not contain or keep any CIF files.",
+                                   wordWrap=True))
+        self.list = QTableWidget(0, 4)
+        self.list.setHorizontalHeaderLabels(["Structure", "Color", "Space group", "a, b, c (Å), α, β, γ (°)"])
+        self.list.verticalHeader().hide()
+        self.list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.setMinimumHeight(110)
+        self.list.setMaximumHeight(150)
+        for c, w in enumerate((190, 56, 110)):
+            self.list.setColumnWidth(c, w)
+        self.list.setIconSize(QSize(30, 14))
+        self.list.horizontalHeader().setStretchLastSection(True)
+        self.list.itemChanged.connect(self.list_edited)
+        self.list.itemSelectionChanged.connect(lambda: self.busy or self.sync())
+        self.list.cellClicked.connect(self.cell_clicked)
+        self.body.addWidget(self.list)
+        h = QHBoxLayout()
+        self.recent = QMenu(self)
+        self.recent.aboutToShow.connect(self.fill_recent)
+        for text, fn, tip in (("Open CIF…", win.open_cif, "You can also drop CIF files on the main window"), ("Recent", None, "CIF files opened before"),
+                              ("Remove", self.remove, "Take the selected structure off the list. The file is not touched.")):
+            b = QPushButton(text, autoDefault=False)
+            b.setToolTip(tip)
+            if fn:
+                b.clicked.connect(lambda *_, fn=fn: fn())
+            else:
+                b.setMenu(self.recent)
+            h.addWidget(b)
+        h.addStretch(1)
+        h.addWidget(QLabel("Tick to show. Double-click a name to change it."))
+        self.body.addLayout(h)
+        # what kind of sample
+        self.powder = QRadioButton("Powder or random grains: all reflections")
+        self.film = QRadioButton("Film or single crystal: only planes parallel to the surface")
+        self.plane = QLineEdit("001")
+        self.plane.setMaximumWidth(90)
+        self.plane.setToolTip("Surface orientation, for example 001, 111, 0001 or 1 1 -2 0")
+        self.plane.editingFinished.connect(self.changed)
+        self.curve = QCheckBox("Also draw the calculated curve over the scan (tab Scan)")
+        self.width_ = QDoubleSpinBox(decimals=2, minimum=0.02, maximum=5, singleStep=0.05, value=0.2, suffix=" °")
+        self.width_.setToolTip("Width (FWHM) of the peaks of the calculated curve")
+        for w in (self.powder, self.film, self.curve):
+            w.toggled.connect(self.changed)
+        self.width_.valueChanged.connect(self.changed)
+        self.sample = QGroupBox("Sample")
+        g = QGridLayout(self.sample)
+        g.addWidget(self.powder, 0, 0, 1, 3)
+        g.addWidget(self.film, 1, 0)
+        g.addWidget(QLabel("Surface"), 1, 1)
+        g.addWidget(self.plane, 1, 2)
+        g.addWidget(self.curve, 2, 0)
+        g.addWidget(QLabel("Peak width"), 2, 1)
+        g.addWidget(self.width_, 2, 2)
+        g.setColumnStretch(0, 1)
+        self.body.addWidget(self.sample)
+        # lattice
+        self.lattice = QGroupBox("Lattice")
+        g = QGridLayout(self.lattice)
+        self.abc, self.abc_label = [], []
+        for i, n in enumerate("abc"):
+            w = QDoubleSpinBox(decimals=4, minimum=0.5, maximum=200, singleStep=0.005, suffix=" Å")
+            w.setKeyboardTracking(False)
+            w.valueChanged.connect(lambda _, i=i: self.cell_typed(i))
+            t = QLabel(n)
+            g.addWidget(t, 0, 2 * i)
+            g.addWidget(w, 0, 2 * i + 1)
+            self.abc.append(w)
+            self.abc_label.append(t)
+        self.space = QDoubleSpinBox(decimals=3, minimum=-20, maximum=20, singleStep=0.05, suffix=" %")
+        self.space.setKeyboardTracking(False)
+        self.space.setToolTip("Distance of the planes parallel to the surface, compared with the CIF")
+        self.space.valueChanged.connect(self.changed)
+        self.space_label = QLabel("Plane spacing, change from the CIF")
+        g.addWidget(self.space_label, 1, 0, 1, 4)
+        g.addWidget(self.space, 1, 4, 1, 2)
+        h = QHBoxLayout()
+        self.near = QDoubleSpinBox(decimals=2, minimum=0.02, maximum=5, singleStep=0.1, value=0.7, suffix=" °")
+        self.near.setKeyboardTracking(False)
+        self.near.setToolTip("A measured peak belongs to a calculated one if they are not farther apart than this")
+        self.near.valueChanged.connect(lambda *_: self.sync())
+        h.addWidget(QLabel("Largest distance between a calculated and a measured peak"))
+        h.addWidget(self.near)
+        h.addStretch(1)
+        for text, fn, tip in (("Fit to the peaks", self.fit, "Change the lattice so that the calculated peaks meet the measured ones"), ("Back to the CIF", self.reset, "")):
+            b = QPushButton(text, autoDefault=False)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda *_, fn=fn: fn())
+            h.addWidget(b)
+        g.addLayout(h, 2, 0, 1, 6)
+        self.body.addWidget(self.lattice)
+        self.out = QLabel(wordWrap=True, textInteractionFlags=Qt.TextSelectableByMouse)
+        self.out.setObjectName("note")
+        self.body.addWidget(self.out)
+        self.table = ResultsTable(0, 7)
+        self.table.setHorizontalHeaderLabels(["hkl", "d (Å)", "Calculated\n2θ (°)", "Strength\n(%)", "Measured\n2θ (°)", "Measured −\ncalculated (°)", "Measured\nstrength (%)"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setMinimumHeight(170)
+        self.body.addWidget(self.table, 1)
+        h = QHBoxLayout()
+        b = QPushButton("Copy table", autoDefault=False)
+        b.clicked.connect(lambda: self.table.copy(True))
+        h.addWidget(b)
+        h.addStretch(1)
+        b = QPushButton("Close", autoDefault=False)
+        b.clicked.connect(self.close)
+        h.addWidget(b)
+        self.body.addLayout(h)
+
+    # ---- list ------------------------------------------------------------
+    def fill_recent(self):
+        self.recent.clear()
+        for p in self.win.cif_files():
+            a = self.recent.addAction(Path(p).name, lambda p=p: self.win.add_cifs([p]))
+            a.setToolTip(p)
+        if not self.recent.actions():
+            self.recent.addAction("(none)").setEnabled(False)
+
+    def current(self):
+        r = self.list.currentRow()
+        return self.win.phases[r] if 0 <= r < len(self.win.phases) else None
+
+    def list_edited(self, item):
+        if self.busy or item.column():
+            return
+        p = self.win.phases[item.row()]
+        p.use, p.name = item.checkState() == Qt.Checked, item.text().strip() or p.crystal.name
+        self.win.refresh_view()
+
+    def cell_clicked(self, r, c):
+        if c == 1:
+            p = self.win.phases[r]
+
+            def pick(color):
+                p.color = color or Phase.COLORS[r % len(Phase.COLORS)]
+                self.win.refresh_view()
+            box = ColorPopup(self, self.win.palette_now(), pick, "Default color")
+            box.move(self.list.viewport().mapToGlobal(self.list.visualItemRect(self.list.item(r, c)).bottomLeft()))
+            box.show()
+
+    def remove(self):
+        if (p := self.current()) is not None:
+            self.win.phases.remove(p)
+            self.win.refresh_view()
+
+    # ---- settings of one structure -----------------------------------------
+    def changed(self, *_):
+        p = self.current()
+        if self.busy or p is None:
+            return
+        plane = xc.planes(self.plane.text())
+        if plane is None:
+            self.out.setText("The surface needs three whole numbers, for example 001 or 1 1 -2.")
+            self.out.show()
+            return
+        if (plane, self.film.isChecked()) != (p.plane, p.film):
+            p.stretch = 1.0 if plane != p.plane else p.stretch
+        else:
+            p.stretch = 1 + self.space.value() / 100
+        p.film, p.plane, p.curve, p.width = self.film.isChecked(), plane, self.curve.isChecked(), self.width_.value()
+        self.win.refresh_view()
+
+    def cell_typed(self, i):
+        p = self.current()
+        if self.busy or p is None:
+            return
+        cell = list(p.cell)
+        for g in xc.system(p.crystal.cell):
+            if i in g:
+                for k in g:
+                    cell[k] = p.crystal.cell[k] * self.abc[i].value() / p.crystal.cell[i]
+        p.cell, p.sig, p.fitted = tuple(cell), None, ()
+        self.win.refresh_view()
+
+    def reset(self):
+        if (p := self.current()) is not None:
+            p.cell, p.sig, p.fitted, p.stretch = p.crystal.cell, None, (), 1.0
+            self.win.refresh_view()
+
+    def fit(self):
+        p, e = self.current(), self.win.xrd_entry()
+        if p is None or e is None:
+            return
+        old = (p.cell, p.stretch)
+        try:
+            for _ in range(3):                                         # closer lines can find more peaks
+                lines = [q for q in self.lines(p, e) if q.strength >= 1 or p.film]
+                got = xc.pairs(lines, e.result.peaks, self.near.value())
+                if not got:
+                    raise DataError("No measured peak is close enough to a calculated one. Make the distance larger, or move the lattice by hand first.")
+                if p.film:
+                    r = [np.sin(np.radians(lines[i].two_theta / 2)) / np.sin(np.radians(q.x / 2)) for i, q in got.items()]
+                    p.stretch *= float(np.mean(r))
+                else:
+                    p.cell, p.sig, p.fitted = xc.fit_cell(p.crystal, [(lines[i].hkl[0], q.x) for i, q in got.items()], e.lam)
+        except DataError as err:
+            p.cell, p.stretch = old
+            QMessageBox.information(self, APP, str(err))
+        self.win.refresh_view()
+
+    @staticmethod
+    def lines(p, e):
+        return p.lines(e.lam, float(e.result.x[0]), float(e.result.x[-1]))
+
+    # ---- show --------------------------------------------------------------
+    def sync(self):
+        self.busy = True
+        at = max(self.list.currentRow(), 0)
+        self.list.setRowCount(len(self.win.phases))
+        for i, p in enumerate(self.win.phases):
+            it = QTableWidgetItem(p.name)
+            it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if p.use else Qt.Unchecked)
+            it.setToolTip(str(p.crystal.path))
+            self.list.setItem(i, 0, it)
+            for c, t in ((1, ""), (2, p.crystal.group or "–"), (3, ", ".join(f"{v:.4g}" if k > 2 else f"{v:.4f}" for k, v in enumerate(p.crystal.cell)))):
+                it = QTableWidgetItem(t)
+                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                if c == 1:
+                    pic = QPixmap(30, 14)
+                    pic.fill(QColor(p.color))
+                    it.setIcon(QIcon(pic))
+                    it.setToolTip("Click to change the color")
+                self.list.setItem(i, c, it)
+        if self.win.phases:
+            self.list.setCurrentCell(min(at, len(self.win.phases) - 1), 0)
+        p, e = self.current(), self.win.xrd_entry()
+        for w in (self.sample, self.lattice):
+            w.setEnabled(p is not None)
+        self.table.setRowCount(0)
+        notes = []
+        if p is None:
+            notes.append("No structure is open yet.")
+        else:
+            (self.film if p.film else self.powder).setChecked(True)
+            self.plane.setText(xc.text_of(p.plane) if min(p.plane) >= 0 else " ".join(map(str, p.plane)))
+            self.plane.setEnabled(p.film)
+            self.curve.setChecked(p.curve)
+            self.curve.setEnabled(not p.film)
+            self.width_.setEnabled(p.curve and not p.film)
+            for k, w in enumerate(self.abc):
+                w.setValue(p.cell[k])
+                w.setVisible(not p.film)
+                self.abc_label[k].setVisible(not p.film)
+            self.space.setValue(100 * (p.stretch - 1))
+            self.space.setVisible(p.film)
+            self.space_label.setVisible(p.film)
+            notes += self.words(p) + p.crystal.notes
+            if e is None:
+                notes.append("Open an XRD scan to compare it.")
+            else:
+                notes += self.fill(p, e)
+        self.out.setText("<br>".join(html.escape(t) for t in notes))
+        self.out.setVisible(bool(notes))
+        self.busy = False
+
+    @staticmethod
+    def words(p):
+        """What the present lattice means"""
+        old = p.crystal.cell
+        if p.film:
+            d = float(xc.spacing(old, p.plane)[0])
+            text = f"Spacing of the ({xc.text_of(p.plane)}) planes: {d * p.stretch:.4f} Å (CIF {d:.4f} Å, change {100 * (p.stretch - 1):+.2f} %)."
+            axis = [k for k in range(3) if p.plane[k]]
+            if len(axis) == 1 and all(abs(old[3 + k] - 90) < 0.02 for k in range(3) if k != axis[0]):
+                text += f" That is {'abc'[axis[0]]} = {old[axis[0]] * p.stretch:.4f} Å."
+            return [text, "The heights of film peaks do not follow the CIF, because the grains are not random."]
+        if p.cell == old:
+            return []
+        part = []
+        for g in xc.system(old):
+            k = g[0]
+            sig = f" ± {p.sig[k]:.4f}" if p.sig and p.sig[k] == p.sig[k] else ""
+            part.append(" = ".join("abc"[j] for j in g) + f" = {p.cell[k]:.4f}{sig} Å ({100 * (p.cell[k] / old[k] - 1):+.2f} %"
+                        + (", not fitted: no peak depends on it" if p.fitted and k not in p.fitted else "") + ")")
+        return ["; ".join(part) + ". The changes are compared with the CIF."]
+
+    def fill(self, p, e):
+        try:
+            rows = self.win.compare_rows(p, e, self.near.value())
+        except DataError as err:
+            return [str(err)]
+        self.table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, t in enumerate(row):
+                it = QTableWidgetItem(t)
+                if c:
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(r, c, it)
+        n = sum(row[4] != "–" for row in rows)
+        return [f"{e.label}: {n} of {len(rows)} calculated peaks have a measured one." if rows else f"{e.label}: this structure has no peak in the range of the scan."]
+
+
+class ZPanel(Panel):
+    """Z scans: where to set Z, and the height of the beam"""
+    def __init__(self, win):
+        super().__init__(win, "Z scan", 620)
+        self.resize(720, 640)
+        self.scan, self.result = None, None
+        self.body.addWidget(QLabel("First Z scan (the sample cuts the direct beam, the curve looks like stairs): XView marks the middle of the first fall and gives the beam height.\n"
+                                   "Second Z scan (on a reflection, the curve is a hill): XView marks the top.", wordWrap=True))
+        self.plot = Plot()
+        self.plot.setMinimumHeight(300)
+        self.body.addWidget(self.plot, 1)
+        self.out = QLabel(wordWrap=True, textInteractionFlags=Qt.TextSelectableByMouse)
+        self.out.setObjectName("note")
+        self.body.addWidget(self.out)
+        self.b_use = QPushButton("Save as XRR setup…", autoDefault=False)
+        self.b_use.setToolTip("Keep this beam height under a name. The XRR layer model can then use it.")
+        self.b_use.clicked.connect(self.save)
+        h = QHBoxLayout()
+        b = QPushButton("Open Z scan…", autoDefault=False)
+        b.clicked.connect(self.choose)
+        h.addWidget(b)
+        h.addWidget(self.b_use)
+        h.addStretch(1)
+        b = QPushButton("Close", autoDefault=False)
+        b.clicked.connect(self.close)
+        h.addWidget(b)
+        self.body.addLayout(h)
+        self.show_scan(None)
+
+    def choose(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Open a Z scan", self.win.settings.value("dir", ""), f"Measurement files ({' '.join('*' + s for s in SUPPORTED)});;All files (*)")
+        if f:
+            try:
+                self.show_scan(load_file(Path(f))[0])
+            except Exception as e:
+                QMessageBox.warning(self, APP, f"{Path(f).name}: {e}")
+
+    def show_scan(self, scan):
+        self.scan, self.result = scan, None
+        self.b_use.setEnabled(False)
+        if scan is None:
+            self.out.hide()
+            self.plot.redraw(None, "Open a Z scan, or drop it on the main window.")
+            return
+        try:
+            r = self.result = xz.analyze(scan.x, scan.y)
+        except DataError as e:
+            self.out.hide()
+            self.plot.redraw(None, str(e))
+            return
+        lines = [f"<b>{html.escape(scan.label)}</b>"]
+        if r.kind == "stairs":
+            lines.append(f"Middle of the first fall: <b>Z = {r.z:.4f} mm</b>." + (" Set Z here." if r.height == r.height else ""))
+            if r.height == r.height:
+                lines += [f"Beam height: <b>{r.height:.3f} ± {r.err:.3f} mm</b>",
+                          "This is right only if the surface was parallel to the beam (ω aligned). A tilted sample makes the beam look higher."]
+                self.b_use.setEnabled(True)
+        elif r.z == r.z:
+            lines.append(f"Top of the hill: <b>Z = {r.z:.4f} mm</b>. Set Z here.")
+        self.out.setText("<br>".join(lines + list(map(html.escape, r.notes))))
+        self.out.show()
+
+        def draw(fig):
+            ax = fig.add_subplot()
+            ax.plot(scan.x, scan.y, color=pp.SCREEN.data_color, marker="o", ms=2.5, lw=0.9, gid="data")
+            pp._dress(ax, pp.SCREEN, "Z (mm)", f"Intensity ({scan.unit})" if scan.unit else "Intensity", nx=6)
+            if r.fit:
+                ax.plot(*r.fit, color=pp.SCREEN.fit_color, lw=1.2)
+            if r.z == r.z:
+                ax.axvspan(r.lo, r.hi, color="#FBE3DA", lw=0, zorder=0)
+                ax.axvline(r.z, color=pp.INK, lw=1, ls=(0, (4, 3)))
+        self.plot.redraw(draw)
+
+    def save(self):
+        name, ok = QInputDialog.getText(self, "XRR setup", f"Name of the setup with a beam height of {self.result.height:.3f} mm:", text="My diffractometer, slit …")
+        if ok and name.strip():
+            self.win.save_setup(name.strip(), round(self.result.height, 3))
+            self.win.statusBar().showMessage(f"The setup “{name.strip()}” is saved. Choose it in the XRR layer model.", 8000)
 
 
 class KindPanel(Panel):
@@ -2198,8 +2781,10 @@ class ExportDialog(QDialog):
         if on["results"]:
             for k, group in self.groups.items():
                 if group:
-                    data(f"{short[k]}_results.csv", lambda p, k=k, g=group: save_table(k, [(n, e.scan, e.result) for e, (n, _) in zip(g, win.legend_items(g))] if k == "PHI" else
+                    data(f"{short[k]}_results.csv", lambda p, k=k, g=group: save_table(k, [(pp.flat(n), e.scan, e.result) for e, (n, _) in zip(g, win.legend_items(g))] if k == "PHI" else
                                                                                        [(e.label, e.scan, e.result) for e in g], p))
+            if cif := [[p.name, e.label, *row] for p in win.phases if p.use for e in self.groups["XRD"] for row in win.compare_rows(p, e, 0.7)]:
+                data("CIF_comparison.csv", lambda p: xc.save_comparison(cif, p))
             fitted = [(e.label, e.result.model) for e in self.groups["XRR"] if e.result.model]
             if turns := win.rotations():
                 data("Phi_scans_rotation.csv", lambda p: xp.save_rotations(turns, p))
@@ -2291,6 +2876,7 @@ class Main(QMainWindow):
         self.ref_all = self.settings.value("ref_all", "false") in (True, "true")
         self.smooth = {}                                     # {kind: Smoothing}
         self.phi_order, self.phi_ref = [], None              # chosen by hand
+        self.phases = []                                     # crystal structures from the user's CIF files
         self.panels = {}
         self.views = {}
         for kind, view in FIRST_VIEWS.items():
@@ -2315,9 +2901,14 @@ class Main(QMainWindow):
         self.b_export = QPushButton("Export…")
         self.b_export.setObjectName("primary")
         self.b_export.clicked.connect(self.export)
+        self.b_origin = QPushButton("Open in Origin")
+        self.b_origin.setToolTip("Draw the visible plot in Origin, with its data in a workbook.\nNeeds Origin 2021 or later on this computer.")
+        self.b_origin.clicked.connect(self.open_in_origin)
+        self.origin = None                    # the helper while it works
         row.addWidget(b_open)
         row.addWidget(self.b_remove)
         row.addStretch(1)
+        row.addWidget(self.b_origin)
         row.addWidget(self.b_export)
         lv.addLayout(row)
 
@@ -2466,6 +3057,9 @@ class Main(QMainWindow):
         self.b_refs = QPushButton("Reference lines…")
         self.b_refs.setToolTip("Mark the peaks of known materials")
         self.b_refs.clicked.connect(self.edit_references)
+        self.b_cif = QPushButton("CIF…")
+        self.b_cif.setToolTip("Compare the scans with your own CIF files")
+        self.b_cif.clicked.connect(lambda: self.panel(CifPanel))
         self.tabs = QTabWidget()
         self.plots = {}
         for key, name in TABS:
@@ -2476,6 +3070,9 @@ class Main(QMainWindow):
         self.fit.timeout.connect(lambda: TABS[self.tabs.currentIndex()][0] != "all" and self.refresh_plot())
         for key in ("scan", *KINDS):
             self.plots[key].canvas.mpl_connect("resize_event", lambda *_: self.fit.start())
+        for key, plot in self.plots.items():
+            if key != "all":
+                plot.allow_edit(self.edit_text)
         self.plots["scan"].canvas.mpl_connect("button_press_event", self.plot_clicked)
         corner = QWidget()
         ch = QHBoxLayout(corner)
@@ -2506,7 +3103,7 @@ class Main(QMainWindow):
         self.pal_label = QLabel("Colors")
         self.c_data = ColorButton(self, "data_color", "Data", "Color of the measured curve")
         self.c_fit = ColorButton(self, "fit_color", "Fit", "Color of the fit")
-        for w in (self.norm, self.offset_label, self.offset, self.fit_on, self.labels, self.b_refs,
+        for w in (self.norm, self.offset_label, self.offset, self.fit_on, self.labels, self.b_refs, self.b_cif,
                   self.pal_label, self.pal, self.spread, self.reverse, self.c_data, self.c_fit):
             ch2.addWidget(w)
         self.fill_palettes(self.settings.value("palette", "Default"))
@@ -2587,6 +3184,7 @@ class Main(QMainWindow):
             return a
         m = bar.addMenu("&File")
         self.a_export = add(m, "&Export…", self.export, QKeySequence.Save, "Figures, data for Origin, PowerPoint, results table")
+        self.a_origin = add(m, "Open in &Origin", self.open_in_origin, "Ctrl+Shift+G", "The visible plot as a graph in Origin, with its data in a workbook")
         m.addSeparator()
         self.a_remove = add(m, "&Remove selected from list", self.remove, None, "The files themselves are not touched")
         self.a_clear = add(m, "Remove &all from list", self.remove_all, None, "The files themselves are not touched")
@@ -2596,6 +3194,7 @@ class Main(QMainWindow):
         m = bar.addMenu("&Import")
         add(m, "&Files…", self.open_dialog, QKeySequence.Open, "XRD, XRR, rocking curve and phi scan files of any diffractometer")
         add(m, "F&older…", self.open_folder, "Ctrl+Shift+O", "All measurement files in one folder")
+        add(m, "&Crystal structure (CIF)…", self.open_cif, "Ctrl+Shift+F", "Compare XRD scans with your own CIF files")
         self.m_recent = m.addMenu("&Recent files")
         self.m_recent.aboutToShow.connect(self.fill_recent)
         m = bar.addMenu("&Edit")
@@ -2630,6 +3229,9 @@ class Main(QMainWindow):
         self.a_model = add(m, "XRR &layer model…", self.open_model, "Ctrl+L", "Fit thickness, density and roughness of every layer")
         self.a_report = add(m, "XRR rep&ort…", self.save_report, "Ctrl+Shift+R", "Report of the fitted layer model with drawings and all curves")
         m.addSeparator()
+        add(m, "&Compare with CIF…", lambda: self.panel(CifPanel), "Ctrl+F", "Calculated patterns of your own CIF files below the XRD scans")
+        add(m, "&Z scan (beam height)…", lambda: self.panel(ZPanel), None, "Middle of the fall or top of the hill, and the beam height for XRR")
+        m.addSeparator()
         add(m, "&Smoothing…", lambda: self.panel(SmoothPanel), "Ctrl+M", "Moving average, Savitzky-Golay or Gauss")
 
         m = bar.addMenu("&Tools")
@@ -2656,6 +3258,8 @@ class Main(QMainWindow):
         self.a_auto.setCheckable(True)
         self.a_auto.setChecked(self.settings.value("auto_update", "true") in (True, "true"))
         add(m, "&Report a problem", lambda: QDesktopServices.openUrl(QUrl(f"{SOURCE}/issues")))
+        self.a_origin_log = add(m, "Details of the last plot in &Origin…", self.show_origin_log, None, "What XView asked Origin to do. Useful when a plot looks wrong")
+        self.a_origin_log.setEnabled(False)
         add(m, "&Licenses", self.show_licenses)
         add(m, f"&About {APP}", self.about)
         self.menus = bar
@@ -2684,6 +3288,7 @@ class Main(QMainWindow):
         self.a_rocking.setEnabled(any(e.kind == "RC" for e in self.entries))
         self.a_report.setEnabled(any(e.result and e.result.model for e in self.entries))
         self.a_export.setEnabled(self.b_export.isEnabled())
+        self.a_origin.setEnabled(self.b_origin.isEnabled())
         self.a_clear.setEnabled(bool(self.entries))
         self.a_copy.setEnabled(self.table.rowCount() > 0)
 
@@ -2919,13 +3524,14 @@ class Main(QMainWindow):
         self.settings.setValue("axes", json.dumps(keep))
 
     def reset_settings(self):
-        if QMessageBox.question(self, APP, "Reset colors, axes, plot and figure settings, reference lines and the recent file list to the "
+        if QMessageBox.question(self, APP, "Reset colors, axes, plot and figure settings, reference lines, labels, XRR setups and the recent file list to the "
                                 "defaults, and delete your own palettes?\n\nThe open measurements stay. "
                                 "This cannot be undone.") != QMessageBox.Yes:
             return
         self.settings.clear()
         self.user_palettes, self.axis, ColorPopup.recent, self.materials, self.own_lines = {}, {}, [], [], ""
         self.ref_near, self.ref_all, self.smooth = 0.3, False, {}
+        self.phases = []
         self.busy = True
         for w, v in ((self.width_, 0), (self.align, 0), (self.limit, 5), (self.r_min, 0), (self.r_max, 0)):
             w.setValue(v)
@@ -3014,18 +3620,176 @@ class Main(QMainWindow):
         return [(e.color, "-") if e.color else a for e, a in zip(group, auto)]
 
     @staticmethod
-    def legend_items(group):
-        """[(legend text, result), ...] of the comparison. A beginning that all names share is left out."""
+    def auto_names(group):
+        """Names of the curves in a comparison. A beginning that all of them share is left out."""
         names = [e.label for e in group]
         if group and group[0].kind == "PHI":
-            return [(e.legend_text or pp.shorten(e.result.params["name"], 60), e.result) for e in group]
+            return [pp.shorten(e.result.params["name"], 60) for e in group]
         if len(group) > 1:
             k = min(map(len, names))
             while k and (len({n[:k] for n in names}) > 1 or names[0][k - 1] not in "_- ."):
                 k -= 1
             if all(len(n) > k for n in names):
                 names = [n[k:] for n in names]
-        return [(e.legend_text or pp.shorten(n, 44), e.result) for e, n in zip(group, names)]
+        return [pp.shorten(n, 44) for n in names]
+
+    @staticmethod
+    def legend_items(group):
+        """[(legend text, result), ...] of the comparison"""
+        return [(e.legend_text or n, e.result) for e, n in zip(group, Main.auto_names(group))]
+
+    def edit_text(self, what, key):
+        """A text in the plot was double-clicked: (present text, function that takes the new one)"""
+        if what == "cif":
+            p = [p for p in self.phases if p.use][int(key)]
+
+            def rename(t):
+                p.name = t or p.crystal.name
+                self.refresh_view()
+            return p.name, rename
+        if what == "axis":
+            a, now = self.axis.get(key), ""
+            for ax in self.visible_plot().fig.axes:
+                for which, (name, _) in getattr(ax, "fv_axes", {}).items():
+                    if name == key:
+                        now = now or getattr(ax, "xv_titles", {}).get(which, "")
+            now = AxesDialog.simple(now)
+            return (a.title if a and a.title else now), lambda t: self.set_axis_title(key, "" if t == now else t)
+        tab = TABS[self.tabs.currentIndex()][0]
+        e = self.current() if int(key) < 0 else self.active_kind(tab)[int(key)]
+        auto = e.label if int(key) < 0 else self.auto_names(self.active_kind(tab))[int(key)]
+        return e.legend_text or auto, lambda t: self.set_label(e, "" if t == auto else t)
+
+    def set_axis_title(self, name, text):
+        """Title of an axis; it stays when the scale of the y axis changes"""
+        kind, _, tail = name.partition("_")
+        for n in [f"{kind}_{t}" for t in SAME_Y if t != "q4"] if tail in SAME_Y and tail != "q4" else [name]:
+            a = replace(self.axis.get(n, pp.Axis()), title=text)
+            self.axis.pop(n, None)
+            if a != pp.Axis():
+                self.axis[n] = a
+        self.save_axes()
+        if self.axes_dialog is not None:
+            self.axes_dialog.shown = None
+        self.refresh_plot()
+
+    # ---- labels are remembered by file --------------------------------------
+    def saved_labels(self):
+        try:
+            d = json.loads(self.settings.value("labels", "") or "{}")
+            return d if isinstance(d, dict) else {}
+        except ValueError:
+            return {}
+
+    def set_label(self, e, text):
+        e.legend_text = text
+        d, key = self.saved_labels(), f"{e.scan.path}|{e.scan.label}"
+        d.pop(key, None)
+        if text:
+            d[key] = text
+        self.settings.setValue("labels", json.dumps(dict(list(d.items())[-1000:])))
+        self.refresh_view()
+
+    # ---- crystal structures ---------------------------------------------------
+    def cif_files(self):
+        try:
+            return [p for p in json.loads(self.settings.value("cif_files", "") or "[]") if isinstance(p, str)]
+        except ValueError:
+            return []
+
+    def open_cif(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Open crystal structures", self.settings.value("cif_dir", "") or self.settings.value("dir", ""),
+                                                "Crystal structures (*.cif);;All files (*)")
+        self.add_cifs(files)
+
+    def add_cifs(self, files, remember=True):
+        failed = []
+        for f in files:
+            try:
+                found = xc.load_cif(f)
+            except DataError as e:
+                failed.append(str(e))
+                continue
+            except Exception as e:
+                failed.append(f"{Path(f).name}: could not be read ({type(e).__name__}: {e})")
+                continue
+            for c in found[:12]:
+                used = {p.color for p in self.phases}
+                self.phases.append(Phase(c, next((k for k in Phase.COLORS if k not in used), Phase.COLORS[len(self.phases) % len(Phase.COLORS)])))
+            if remember:
+                self.settings.setValue("cif_dir", str(Path(f).parent))
+                self.settings.setValue("cif_files", json.dumps(([str(f)] + [x for x in self.cif_files() if x != str(f)])[:10]))
+        if failed:
+            QMessageBox.warning(self, APP, "\n\n".join(failed[:8]))
+        if len(failed) < len(files):
+            self.refresh_view()
+            self.panel(CifPanel)
+            self.panels[CifPanel].list.setCurrentCell(len(self.phases) - 1, 0)
+
+    def xrd_entry(self):
+        """The scan that the structures are compared with"""
+        cur = self.current()
+        return cur if cur is not None and cur.kind == "XRD" and cur.result else next(iter(self.active_kind("XRD")), None)
+
+    def phase_marks(self):
+        """The structures to draw, with their lines in the range of the XRD scans"""
+        shown = [e for e in self.entries if e.kind == "XRD" and e.result]
+        first = self.xrd_entry()
+        if first is None or not any(p.use for p in self.phases):
+            return ()
+        lo, hi = min(float(e.result.x[0]) for e in shown), max(float(e.result.x[-1]) for e in shown)
+        out = []
+        for p in self.phases:
+            if not p.use:
+                continue
+            try:
+                lines = p.lines(first.lam, lo, hi)
+            except DataError:
+                lines = []
+            curve, r = None, first.result
+            if p.curve and not p.film and lines:
+                x = np.arange(r.x[0], r.x[-1], min(0.01, getattr(p, "width", 0.2) / 10))
+                y = xc.curve(lines, x, getattr(p, "width", 0.2))
+                inside = [q for q in lines if r.x[0] <= q.two_theta <= r.x[-1]]
+                got = xc.pairs(inside, r.peaks, 0.7)               # as high as the measured peak of the strongest line that has one
+                floor, high = float(np.percentile(r.y, 10)), float(r.y.max())
+                if got:
+                    i = max(got, key=lambda i: inside[i].strength)
+                    high = got[i].height * max(q.strength for q in inside) / inside[i].strength
+                curve = x, floor + high * y
+            keep = [q for q in lines if q.strength >= 1 or p.film]
+            out.append(pp.Marks(p.name, p.color, tuple((q.two_theta, 100.0 if p.film else q.strength, xc.text_of(q.hkl[0])) for q in keep), curve))
+        return tuple(out)
+
+    def compare_rows(self, p, e, near):
+        """Rows of the comparison table of one structure and one scan"""
+        lines = [q for q in p.lines(e.lam, float(e.result.x[0]), float(e.result.x[-1])) if q.strength >= 0.5 or p.film]
+        got = xc.pairs(lines, e.result.peaks, near)
+        top = max((q.height for q in got.values()), default=1)
+        rows = []
+        for i, q in enumerate(lines):
+            m = got.get(i)
+            rows.append([", ".join(map(xc.text_of, q.hkl[:3])), f"{q.d:.4f}", f"{q.two_theta:.3f}", "–" if p.film else f"{q.strength:.1f}",
+                         *((f"{m.x:.3f}", f"{m.x - q.two_theta:+.3f}", f"{100 * m.height / top:.1f}") if m else ("–", "–", "–"))])
+        return rows
+
+    # ---- XRR setups ---------------------------------------------------------
+    def setups(self):
+        """{name: beam height in mm}"""
+        try:
+            d = json.loads(self.settings.value("setups", "") or "{}")
+            return {str(k): float(v) for k, v in d.items()}
+        except (ValueError, TypeError, AttributeError):
+            return {}
+
+    def save_setup(self, name, height):
+        d = self.setups()
+        d.pop(name, None)
+        if height:
+            d[name] = height
+        self.settings.setValue("setups", json.dumps(d))
+        if self.model_dialog is not None:
+            self.model_dialog.fill_setups()
 
     def edit_legend(self, row):
         e = self.entries[row]
@@ -3034,8 +3798,7 @@ class Main(QMainWindow):
                                         f"{'Name' if phi else 'Legend text'} for {e.label}\n(leave empty for automatic):",
                                         text=e.legend_text or (e.result.params["name"] if phi else ""))
         if ok:
-            e.legend_text = text.strip()
-            self.refresh_view()
+            self.set_label(e, text.strip())
 
     def color_menu(self, rows, at):
         def pick(c):
@@ -3092,7 +3855,14 @@ class Main(QMainWindow):
         self.add_files(files)
 
     def add_files(self, paths, folder=False, remember=True):
-        failed, first_new = [], len(self.entries)
+        cifs = [p for p in paths if Path(p).suffix.lower() == ".cif"]
+        if cifs:
+            paths = [p for p in paths if p not in cifs]
+            self.add_cifs(cifs, remember)
+            if not paths:
+                return
+        failed, first_new, z_scan = [], len(self.entries), None
+        names = self.saved_labels()
         have = {e.scan.path for e in self.entries}
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -3101,7 +3871,11 @@ class Main(QMainWindow):
                 if p in have:
                     continue
                 try:
-                    self.entries += [Entry(s) for s in load_file(p)]
+                    scans = load_file(p)
+                    z_scan = next((s for s in scans if s.kind == "Z"), z_scan)
+                    for e in [Entry(s) for s in scans if s.kind != "Z"]:
+                        e.legend_text = names.get(f"{e.scan.path}|{e.scan.label}", "")
+                        self.entries.append(e)
                 except DataError as e:
                     failed.append(f"{p.name}: {e}")
                     continue
@@ -3115,6 +3889,9 @@ class Main(QMainWindow):
                     self.settings.setValue("recent_files", json.dumps(recent[:10]))
         finally:
             QApplication.restoreOverrideCursor()
+        if z_scan is not None:
+            self.panel(ZPanel)
+            self.panels[ZPanel].show_scan(z_scan)
         new = self.entries[first_new:]
         self.rebuild(select=first_new if new else None)
         if failed and folder:                 # other text files in a folder are normal
@@ -3376,7 +4153,7 @@ class Main(QMainWindow):
     def rotations(self):
         """[(layer, reference, angle, uncertainty), ...]"""
         group, ref = self.active_kind("PHI"), self.phi_reference()
-        names = {id(e): n for e, (n, _) in zip(group, self.legend_items(group))}
+        names = {id(e): pp.flat(n) for e, (n, _) in zip(group, self.legend_items(group))}
         out = []
         for e in group:
             if e is not ref and (v := xp.rotation(e.result, ref.result)):
@@ -3489,7 +4266,7 @@ class Main(QMainWindow):
         self.table.setColumnCount(len(heads))
         self.table.setHorizontalHeaderLabels(heads)
         self.table.setRowCount(len(rows))
-        names = {id(e): n for e, (n, _) in zip(group, self.legend_items(group))} if kind == "PHI" else {}
+        names = {id(e): pp.flat(n) for e, (n, _) in zip(group, self.legend_items(group))} if kind == "PHI" else {}
         for r, (e, row) in enumerate(rows):
             for c, t in enumerate([names.get(id(e), e.label)] + row):
                 it = QTableWidgetItem(t)
@@ -3556,7 +4333,7 @@ class Main(QMainWindow):
         self.shown_view = kind
 
     def view(self, kind):
-        return replace(self.views[kind], refs=self.references() if kind == "XRD" else (), all_refs=self.ref_all)
+        return replace(self.views[kind], refs=self.references() if kind == "XRD" else (), all_refs=self.ref_all, phases=self.phase_marks() if kind == "XRD" else ())
 
     def parts(self, kind, entry=None):
         """The plots of one measurement: "fit", "gauss", "fft" """
@@ -3592,6 +4369,9 @@ class Main(QMainWindow):
         self.fit_on.setVisible(scan)
         self.labels.setVisible(key != "all" and kind in ("XRD", "PHI"))
         self.b_refs.setVisible(kind == "XRD" and key != "all")
+        self.b_cif.setVisible(kind == "XRD" and key != "all")
+        n = sum(p.use for p in self.phases)
+        self.b_cif.setText(f"CIF ({n})…" if n else "CIF…")
         self.b_refs.setText("Reference lines (set)…" if self.references() else "Reference lines…")
         for w in (self.c_data, self.c_fit):
             w.setVisible(not compare)
@@ -3609,7 +4389,7 @@ class Main(QMainWindow):
         elif scan:
             def one(f):
                 w, h = f.get_size_inches() * 72
-                f.suptitle(cur.legend, fontsize=11, color=pp.INK)
+                f.suptitle(pp.plain(cur.legend), fontsize=11, color=pp.INK, gid="name:-1")
                 parts, st = self.parts(kind, cur), replace(pp.SCREEN, **style)
                 for i, part in enumerate(parts, 1):
                     ax = f.add_subplot(1, len(parts), i)
@@ -3633,7 +4413,7 @@ class Main(QMainWindow):
                 if pp.has_legend(ax):
                     pp.legend_inside([ax], w - 70, h - 55, st)
                 else:
-                    f.suptitle(group[0].legend, fontsize=11, color=pp.INK)
+                    f.suptitle(pp.plain(group[0].legend), fontsize=11, color=pp.INK, gid="name:0")
             plot.redraw(many, "" if group else f"No {NOUNS[key]} is ticked.\nIf XView took a file for another type, "
                         "right-click the file and choose its type.")
         else:
@@ -3644,11 +4424,15 @@ class Main(QMainWindow):
                 w, h = f.get_size_inches() * 72
                 axs = f.subplots(rows, cols, squeeze=False).ravel()
                 for ax, e in zip(axs, good):
-                    pp.draw_scan(ax, e.result, replace(pp.SCREEN_SMALL, **{**style, "axes": {}}), self.view(e.kind), "fit", (w / cols - 60, h / rows - 60))
-                    ax.set_title(pp.shorten(e.legend, 40), fontsize=9, color=pp.INK)
+                    pp.draw_scan(ax, e.result, replace(pp.SCREEN_SMALL, **{**style, "axes": {}}), replace(self.view(e.kind), phases=()), "fit", (w / cols - 60, h / rows - 60))
+                    ax.set_title(pp.plain(pp.shorten(e.legend, 40)), fontsize=9, color=pp.INK)
                 for ax in axs[len(good):]:
                     ax.set_axis_off()
             plot.redraw(grid, min_height=230 * rows)
+        for ax in plot.fig.axes:
+            ax.xv_home = ax.get_xlim(), ax.get_ylim()                 # to notice a zoom
+        self.b_origin.setEnabled(self.origin is None and any(ax.axison and ax.lines for ax in plot.fig.axes))
+        self.a_origin.setEnabled(self.b_origin.isEnabled())
         self.b_axes.setEnabled(key != "all" and any(getattr(a, "fv_axes", None) for a in plot.fig.axes))
         self.b_axes.setText("Axes (set)…" if self.axis else "Axes…")
         if self.axes_dialog is not None and self.axes_dialog.isVisible():
@@ -3658,6 +4442,108 @@ class Main(QMainWindow):
     def export(self):
         if self.active():
             ExportDialog(self, self.active(), self.current()).exec()
+
+    def saved_style(self):
+        """Size, text and lines of the figures, as set in the Export window"""
+        d, s = pp.Style(), self.settings
+        return pp.Style(**{k: to_number(s.value(f"style/{k}", "")) or getattr(d, k) for k in ("width_mm", "height_mm", "label_pt", "tick_pt", "frame_lw", "line_lw")}, **self.colors())
+
+    def origin_job(self):
+        """The visible plot in plain numbers: what the Export window would save, in the range that is visible now"""
+        key, st, plot = TABS[self.tabs.currentIndex()][0], self.saved_style(), self.visible_plot()
+        on = [ax for ax in plot.fig.axes if ax.axison]
+        zoom = [None if (ax.get_xlim(), ax.get_ylim()) == getattr(ax, "xv_home", None) else (ax.get_xlim(), ax.get_ylim()) for ax in on]
+        pages = []
+        if key == "scan":
+            entries = [self.current()]
+            e, parts = entries[0], self.parts(entries[0].kind, entries[0])
+            for i, part in enumerate(parts):
+                tail = {"gauss": "Gauss fit", "fft": "Thickness", "depth": "Density"}.get(part, "Plot")
+                pages.append(xo.describe(pp.scan_figure(e.result, st, self.view(e.kind), part), pp.flat(e.legend), tail, [pp.flat(e.legend)], zoom[i:i + 1]))
+            name = pp.flat(e.legend)
+        elif key in KINDS:
+            entries = self.active_kind(key)
+            items, looks = self.legend_items(entries), self.looks(entries)
+            fig = pp.phi_figure(items, st, self.view(key), looks) if key == "PHI" else pp.compare_figure(items, st, self.view(key), looks)
+            name = f"{KINDS[key]}: comparison" if len(entries) > 1 else pp.flat(items[0][0])
+            pages.append(xo.describe(fig, name, "Plot", [pp.flat(n) for n, _ in items], zoom))
+        else:
+            entries, name = self.active(), "All measurements"
+            st = replace(st, axes={})
+            views = {k: replace(self.view(k), phases=()) for k in KINDS}
+            for i in range(0, len(entries), 12):
+                page = entries[i:i + 12]
+                fig = pp.grid_figure([(e.legend, e.result) for e in page], st, views)
+                pages.append(xo.describe(fig, name, f"Plot {i // 12 + 1}", [pp.flat(e.legend) for e in page], zoom[i:i + 12]))
+        sheets = [{"name": f"Measured {i}" if len(entries) > 1 else "Measured", "columns": xo.measured(fx.scan_columns(e.label, e.result))} for i, e in enumerate(entries, 1)]
+        return {"name": f"{APP}: {name}", "pages": pages, "sheets": sheets}
+
+    def show_origin_log(self):
+        box = QDialog(self)
+        box.setWindowTitle("Last plot in Origin")
+        v, t = QVBoxLayout(box), QTextBrowser()
+        t.setPlainText(self.origin_log)
+        v.addWidget(t)
+        b = QPushButton("Copy")
+        b.clicked.connect(lambda: QApplication.clipboard().setText(self.origin_log))
+        v.addWidget(b, 0, Qt.AlignRight)
+        box.resize(760, 460)
+        box.exec()
+
+    def open_in_origin(self):
+        """Starts a helper that draws the visible plot in Origin. XView can be used in the meantime"""
+        if self.origin is not None or not self.b_origin.isEnabled():
+            return
+        folder = tempfile.mkdtemp(prefix="XView_Origin_")
+        job = Path(folder) / "plot.json"
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            job.write_text(json.dumps(self.origin_job()), encoding="utf-8")
+        except OSError as err:
+            shutil.rmtree(folder, ignore_errors=True)
+            QMessageBox.warning(self, APP, f"The plot could not be prepared for Origin:\n\n{err}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        p = self.origin = QProcess(self)
+        p.setProgram(sys.executable)
+        p.setArguments([*([] if getattr(sys, "frozen", False) else [str(HERE / "app.py")]), "--origin", str(job)])
+        p.finished.connect(lambda *_: self.origin_done(job))
+        p.errorOccurred.connect(lambda err: err == QProcess.FailedToStart and self.origin_done(job))
+        self.b_origin.setEnabled(False)
+        self.a_origin.setEnabled(False)
+        self.b_origin.setText("Opening…")
+        self.statusBar().showMessage("Opening the plot in Origin. If Origin was closed, this can take half a minute…")
+        p.start()
+
+    def origin_done(self, job):
+        if self.origin is None:
+            return
+        self.origin.deleteLater()
+        self.origin = None
+        self.b_origin.setText("Open in Origin")
+        self.b_origin.setEnabled(any(ax.axison and ax.lines for ax in self.visible_plot().fig.axes))
+        self.a_origin.setEnabled(self.b_origin.isEnabled())
+        self.statusBar().clearMessage()
+        try:
+            out = json.loads(job.with_suffix(".result").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            out = {"ok": False, "error": "The connection to Origin ended before the plot was finished.", "failed": [], "log": "", "graphs": []}
+        shutil.rmtree(job.parent, ignore_errors=True)
+        failed = "".join(f"\nnot taken: {f}" for f in out["failed"])
+        self.origin_log = f"{APP} {VERSION}\n{out['log']}{failed}"
+        self.a_origin_log.setEnabled(bool(out["log"]))
+        if out["ok"] and not out["failed"]:
+            self.statusBar().showMessage(f"Opened in Origin: {', '.join(out['graphs'])}", 15000)
+            return
+        if out["ok"]:
+            text = f"The plot is open in Origin ({', '.join(out['graphs'])}), but Origin did not take {len(out['failed'])} of the settings. Something may look different."
+        else:
+            text = out["error"]
+        box = QMessageBox(QMessageBox.Information if out["ok"] else QMessageBox.Warning, APP, text, parent=self)
+        if out["log"]:
+            box.setDetailedText(self.origin_log)
+        box.exec()
 
     def exported(self, folder, n, text=None, parent=None):
         self.statusBar().showMessage(f"Saved {n} files in {folder}", 15000)
@@ -3709,10 +4595,10 @@ def light_palette():
     return p
 
 
-def self_test():
-    """XView --selftest: made-up curves, every window, every kind of output. Exit code 0 = all fine."""
+def self_test(folder=None):
+    """XView --selftest: does the program start with all its parts? XView --selftest FOLDER: also every kind of file, window and output, with the
+    scans that tests/made_up.py writes into that folder. The program itself contains no scans. Exit code 0 = all fine."""
     import os
-    import xv_synthetic
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QApplication(sys.argv[:1])
     with tempfile.TemporaryDirectory() as d:
@@ -3725,7 +4611,21 @@ def self_test():
         win.materials = ["ZnO", "MgO"]
         win.show()
         app.processEvents()
-        win.add_files(xv_synthetic.write(d), remember=False)
+        assert QSslSocket.supportsSsl(), "no secure connection for the update check"
+        for name in ("GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "xview.ico", "xv_scattering.npz", "xv_form_factors.npz", MANUAL, "assets/xview_logo.png"):
+            assert (HERE / name).exists(), f"{name} is missing"
+        assert not start_screen().pixmap().isNull()
+        for cls in (KindPanel, MachinePanel, PeaksPanel, SmoothPanel, CifPanel, ZPanel):
+            win.panel(cls)
+        import xv_send
+        if sys.platform == "win32":
+            import originpro
+            assert originpro.oext and callable(xv_send.installed) and xv_send.installed() in (True, False), "package for Origin"
+        if folder is None:
+            if sys.stdout:
+                print(f"{APP} {VERSION}: started with all its parts")
+            return
+        win.add_files(sorted(p for p in Path(folder).glob("*.txt") if not p.name.startswith("Zscan")), remember=False)
         assert win.entries[0].scan.path.name in win.windowTitle()
         kinds = {e.kind for e in win.entries if e.result}
         assert kinds == set(KINDS), f"kinds: {kinds}"
@@ -3740,11 +4640,14 @@ def self_test():
             dialog.work()
         assert e.result.model.fitted and abs(e.model.layers[0].thickness.value - 24) < 0.5, "layer model"
         dialog.close()
-        for cls in (KindPanel, MachinePanel, PeaksPanel, SmoothPanel):
-            win.panel(cls)
         win.open_rocking()
         win.panels[RockingPanel].compare()
         assert win.panels[RockingPanel].ranks.rowCount() == len(rc.FUNCTIONS)
+        win.add_files([Path(folder) / "cubic.cif"], remember=False)
+        assert any(row[0].startswith("200") and row[4] != "–" for row in win.compare_rows(win.phases[0], win.active_kind("XRD")[0], 0.5)), "CIF"
+        win.panels[CifPanel].fit()
+        win.add_files([Path(folder) / "Zscan_1.txt"], remember=False)
+        assert abs(win.panels[ZPanel].result.height - 0.1) < 0.005, "Z scan"
         win.smooth["XRD"] = Smoothing("sg", 9)
         win.recalculate()
         win.open_axes()
@@ -3763,16 +4666,7 @@ def self_test():
         files = [f for f in out.rglob("*") if f.is_file()]
         assert len(files) > 80 and all(f.stat().st_size for f in files), f"only {len(files)} files saved"
         assert {f.suffix for f in files} == {".xlsx", ".txt", ".csv", ".tiff", ".jpg", ".png", ".pdf", ".svg", ".pptx", ".html", ".json"}
-        from openpyxl import Workbook
-        wb = Workbook()
-        for row in (["2theta", "Intensity"], *([30 + k / 50, 5 + k % 7] for k in range(60))):
-            wb.active.append(row)
-        wb.save(Path(d) / "table.xlsx")
-        assert len(load_file(Path(d) / "table.xlsx")[0].x) == 60
-        assert QSslSocket.supportsSsl(), "no secure connection for the update check"
-        for name in ("GUIDE.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "xview.ico", "xv_scattering.npz", MANUAL, "assets/xview_logo.png"):
-            assert (HERE / name).exists(), f"{name} is missing"
-        assert not start_screen().pixmap().isNull()
+        assert len(load_file(Path(folder) / "table.xlsx")[0].x) == 60
         if sys.stdout:                      # None in a windowed .exe
             print(f"{APP} {VERSION}: self test passed, {len(files)} files")
 
@@ -3780,7 +4674,8 @@ def self_test():
 def main():
     if "--selftest" in sys.argv:
         try:
-            self_test()
+            i = sys.argv.index("--selftest")
+            self_test(*sys.argv[i + 1:i + 2])
         except Exception:                   # a windowed .exe has no console, so keep the reason in a file
             import traceback
             Path("xview_selftest.log").write_text(traceback.format_exc(), encoding="utf-8")

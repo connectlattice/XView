@@ -9,10 +9,12 @@ from dataclasses import dataclass, field as _field, replace as _replace
 import matplotlib
 import numpy as np
 from matplotlib import font_manager
+from matplotlib.backends.backend_agg import RendererAgg
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
 from matplotlib.textpath import TextPath
-from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator, MultipleLocator, NullFormatter, NullLocator
+from matplotlib.patches import Rectangle
+from matplotlib.ticker import Locator, AutoMinorLocator, LogLocator, MaxNLocator, MultipleLocator, NullFormatter, NullLocator
 
 from xv_colors import PALETTES, curve_colors
 from xv_core import angle_of, q_of
@@ -75,6 +77,15 @@ SCREEN_SMALL = Style(label_pt=9, tick_pt=8, frame_lw=1.0, line_lw=1.0)
 
 
 @dataclass
+class Marks:
+    """The calculated pattern of a crystal structure"""
+    name: str
+    color: str
+    lines: tuple                    # ((2θ, strength in %, hkl), ...)
+    curve: tuple | None = None      # (2θ, intensity)
+
+
+@dataclass
 class View:
     """What to show for one kind of data."""
     scale: str = "log"         # "log", "lin", "sqrt", "q4" (XRR: intensity times q⁴)
@@ -86,6 +97,7 @@ class View:
     tags: bool = False         # comparisons: position at every peak of every curve
     all_refs: bool = False     # reference lines also where the scan has no peak
     refs: tuple = ()           # [(text, d in Å), ...]
+    phases: tuple = ()         # crystal structures to compare with: (Marks, ...)
 
 
 AXIS = {"2T": "2θ (°)", "OM": "ω (°)", "PHI": "φ (°)", "CHI": "χ (°)"}
@@ -109,6 +121,22 @@ def to_angle(r, view, x):
     if view.x == "q" and r.kind in ("XRD", "XRR"):
         return 2 * np.degrees(np.arcsin(np.clip(x * r.lam / (4 * np.pi), -1, 1)))
     return x
+
+
+class From(Locator):
+    """Ticks of another locator, but only from a value on: below it are the lines of the crystal structures"""
+    def __init__(self, base, low):
+        self.base, self.low = base, low
+
+    def set_axis(self, axis):
+        super().set_axis(axis)
+        self.base.set_axis(axis)
+
+    def __call__(self):
+        return [v for v in self.base() if v >= self.low]
+
+    def tick_values(self, vmin, vmax):
+        return [v for v in self.base.tick_values(vmin, vmax) if v >= self.low]
 
 
 def curve_of(r):
@@ -187,6 +215,11 @@ def plain(text):
     return re.sub(r"[₀-₉]+(?:\.[₀-₉]+)?", lambda m: "$_{" + "".join("." if c == "." else str(ord(c) - 0x2080) for c in m[0]) + "}$", text)
 
 
+def flat(text):
+    """Text without the signs for small letters: for tables, and to guess its width"""
+    return re.sub(r"[_^]\{([^{}]*)\}", r"\1", text.replace("$", ""))
+
+
 # --------------------------------------------------------------------------
 # Drawing
 # --------------------------------------------------------------------------
@@ -250,8 +283,9 @@ def _label_room(st, h_pt):
 def _peak_labels(ax, r, view, st, w_pt, h_pt, move=None, color=INK, used=None):
     """Position above every peak. Labels that would touch a higher one are left out."""
     fs = max(6.0, st.tick_pt * (0.8 if used is None else 0.7))
-    if not hasattr(ax, "xv_top"):
+    if not hasattr(ax, "xv_top") and not hasattr(ax, "xv_room"):          # once, or the labels of the first curve would not fit any more
         _headroom(ax, st, _label_room(st, h_pt))
+        ax.xv_room = True
     own = used is None
     used, k = [] if own else used, move or factor(r, view)
     y_all = shown_y(r, view, r.x, curve_of(r), k)
@@ -314,6 +348,62 @@ def _reference(ax, results, view, st, w_pt, h_pt, more=0.0):
         last = u
 
 
+def _strip(ax, view, st, h_pt):
+    """(share of the height for one structure, is the y range free to grow)"""
+    fs = max(5.0, min(st.tick_pt * 0.7, 9))
+    given = st.axes.get(ax.fv_axes["y"][0])
+    return min(fs * 2.1 + 23, 0.45 * h_pt / len(view.phases)) / h_pt, not (given and (given.lo is not None or given.hi is not None))
+
+
+def _height_above(ax, r, view, st, h_pt):
+    """Height that stays for the curves above the crystal structures, so that their labels get enough room"""
+    if r.kind != "XRD" or not view.phases:
+        return h_pt
+    each, free = _strip(ax, view, st, h_pt)
+    return h_pt * (1 - len(view.phases) * each) if free else h_pt
+
+
+def _phases(ax, r, view, st, w_pt, h_pt):
+    """The lines of the crystal structures, in a strip of their own below the curves"""
+    n = len(view.phases)
+    fs = max(5.0, min(st.tick_pt * 0.7, 9))
+    each, free = _strip(ax, view, st, h_pt)                                    # hkl over a stick
+    old = ax.get_ylim()[0]
+    ax.xv_low = n * each
+    if free:
+        stretch(ax, 0, n * each)
+        for get, put in ((ax.yaxis.get_major_locator, ax.yaxis.set_major_locator), (ax.yaxis.get_minor_locator, ax.yaxis.set_minor_locator)):
+            put(From(get(), old))
+    ax.add_patch(Rectangle((0, 0), 1, n * each, transform=ax.transAxes, color="white", lw=0, zorder=6))
+    both = ax.get_xaxis_transform()
+    lo, hi = ax.get_xlim()
+    for i, p in enumerate(view.phases):
+        base = (n - 1 - i) * each
+        ax.plot([0, 1], [base + each] * 2, transform=ax.transAxes, color=GRAY, lw=st.frame_lw * 0.4, zorder=7, gid="ref", label="_Border")
+        marks = [(float(shown_x(r, view, np.array([a]))[0]), s, t) for a, s, t in p.lines]
+        marks = [m for m in marks if lo <= m[0] <= hi]
+        tall = max(each - (fs * 2.1 + 3) / h_pt, 0.3 * each)
+        for x, s, _ in marks:
+            ax.plot([x, x], [base, base + tall * max(s / 100, 0.05)], transform=both, color=p.color, lw=max(0.8, st.line_lw), zorder=8, solid_capstyle="butt", gid="ref",
+                    label=f"_Peaks of {flat(plain(p.name))}")
+        size = fs
+        while size > 4 and _text_width(flat(p.name), size) > 0.6 * w_pt:
+            size -= 0.5
+        wide = (_text_width(flat(p.name), size) + 6) / w_pt
+        us = [(m[0] - lo) / (hi - lo) for m in marks]
+        side = min((0, 1), key=lambda k: sum((u < wide + fs / w_pt) if k == 0 else (u > 1 - wide - fs / w_pt) for u in us))
+        ax.text(0.012 if side == 0 else 0.988, base + each - 2 / h_pt, plain(p.name), transform=ax.transAxes, fontsize=size, color=p.color, va="top",
+                ha="left" if side == 0 else "right", zorder=10, gid=f"cif:{i}")
+        used = []
+        for x, s, t in sorted(marks, key=lambda m: -m[1]):
+            u = (x - lo) / (hi - lo)
+            if any(abs(u - o) * w_pt < fs * 1.05 for o in used) or not 0.004 < u < 0.996 or (u < wide if side == 0 else u > 1 - wide):
+                continue
+            used.append(u)
+            ax.annotate(t, (x, base + tall * max(s / 100, 0.05)), xycoords=both, xytext=(0, 1.5), textcoords="offset points", rotation=90, ha="center", va="bottom",
+                        fontsize=fs * 0.9, color=INK, annotation_clip=True, zorder=9)
+
+
 def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
     """One measurement. part: "fit", "gauss" (rocking curve with a plain Gauss fit) or "fft" (thickness spectrum)"""
     if part == "fft":
@@ -326,14 +416,14 @@ def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
     x, y = shown_x(r, view, r.x), shown_y(r, view, r.x, curve_of(r))
     dots = r.kind == "RC" and view.fit
     if r.smooth is not None:                       # the measured points stay visible
-        ax.plot(x, shown_y(r, view, r.x, r.y), color=PALE, lw=st.line_lw * 0.7, gid="raw", zorder=1)
+        ax.plot(x, shown_y(r, view, r.x, r.y), color=PALE, lw=st.line_lw * 0.7, gid="raw", zorder=1, label="_Measured")
     ax.plot(x, y, color=st.data_color, gid="data", zorder=2,
             **(dict(ls="", marker="o", ms=max(1.2, st.line_lw * 1.6), mew=0) if dots else dict(lw=st.line_lw)))
     text = ""
     if view.fit and r.kind == "RC":
         curves = [r.gauss] if part == "gauss" and r.gauss else r.fits
-        for a, b in (r.parts if part != "gauss" else ()):
-            ax.plot(shown_x(r, view, a), shown_y(r, view, a, b), color=GRAY, lw=st.line_lw * 0.8, ls=(0, (4, 2)), zorder=3)
+        for i, (a, b) in enumerate(r.parts if part != "gauss" else (), 1):
+            ax.plot(shown_x(r, view, a), shown_y(r, view, a, b), color=GRAY, lw=st.line_lw * 0.8, ls=(0, (4, 2)), zorder=3, label=f"_Peak {i}")
         for a, b in curves:
             ax.plot(shown_x(r, view, a), shown_y(r, view, a, b), color=st.fit_color, lw=st.line_lw, zorder=4)
         if part == "gauss" and r.gauss:
@@ -362,17 +452,25 @@ def draw_scan(ax, r, st: Style, view: View, part="fit", size=None):
             a = 2 * np.degrees(np.arcsin(q * r.lam / (4 * np.pi)))
             near = [r.y[np.abs(r.x - v) < 0.02].min() if (np.abs(r.x - v) < 0.02).any() else np.interp(v, r.x, r.y) for v in a]
             ax.plot(shown_x(r, view, a), np.maximum(shown_y(r, view, a, np.array(near)) * 0.75, ax.get_ylim()[0]), ls="", marker="^", ms=st.tick_pt * 0.45,
-                    color=st.fit_color, zorder=5)
+                    color=st.fit_color, zorder=5, label="_Minima")
         if r.model:
             text = "\n".join(f"{plain(pretty(v.material))}: {v.thickness.value:.1f} nm" for v in r.model.layers[:-1])
         elif r.thickness:
             text = "\n".join(f"t{i if len(r.thickness) > 1 else ''} = {t:.1f} nm" for i, t in enumerate(r.thickness, 1))
     if r.kind in ("XRD", "PHI"):
-        labels = view.labels and bool(r.peaks)
+        labels, high = view.labels and bool(r.peaks), _height_above(ax, r, view, st, h_pt)
         if lines_of([r], view):
-            _reference(ax, [r], view, st, w_pt, h_pt, _label_room(st, h_pt) if labels else 0)
+            _reference(ax, [r], view, st, w_pt, high, _label_room(st, high) if labels else 0)
         if labels:
-            _peak_labels(ax, r, view, st, w_pt, h_pt)
+            _peak_labels(ax, r, view, st, w_pt, high)
+        if r.kind == "XRD" and view.phases:
+            for p in view.phases:
+                if p.curve is not None:
+                    a, b = p.curve
+                    ok = (a >= r.x[0]) & (a <= r.x[-1])
+                    ax.plot(shown_x(r, view, a[ok]), shown_y(r, view, a[ok], b[ok]), color=p.color, lw=st.line_lw * 0.8, ls=(0, (4, 1.5)), zorder=4,
+                            label=f"_Calculated: {flat(plain(p.name))}")
+            _phases(ax, r, view, st, w_pt, h_pt)
     if text:
         note_inside(ax, text, w_pt, h_pt, st)
 
@@ -396,16 +494,20 @@ def draw_compare(ax, items, st: Style, view: View, looks=None, size=None):
     looks = looks or curve_colors(PALETTES["Default"], len(items))
     results = [r for _, r in items]
     for i, ((label, r), (color, ls)) in enumerate(zip(items, looks)):
-        ax.plot(shown_x(r, view, r.x), shown_y(r, view, r.x, curve_of(r), factor(r, view, i, True)), color=color, ls=ls, lw=st.line_lw, label=label,
+        ax.plot(shown_x(r, view, r.x), shown_y(r, view, r.x, curve_of(r), factor(r, view, i, True)), color=color, ls=ls, lw=st.line_lw, label=plain(label),
                 gid="data", zorder=3 + len(items) - i)
     _finish(ax, st, results[0].kind, view, results, True)
     tags = view.tags and results[0].kind == "XRD" and any(r.peaks for r in results)
+    size = size or (400, 300)
+    above = size[0], _height_above(ax, results[0], view, st, size[1])
     if results[0].kind == "XRD" and lines_of(results, view):
-        _reference(ax, results, view, st, *(size or (400, 300)), more=_label_room(st, (size or (400, 300))[1]) if tags else 0)
+        _reference(ax, results, view, st, *above, more=_label_room(st, above[1]) if tags else 0)
     if tags:
         used = []
         for i, (r, (color, _)) in reversed(list(enumerate(zip(results, looks)))):
-            _peak_labels(ax, r, view, st, *(size or (400, 300)), move=factor(r, view, i, True), color=color, used=used)
+            _peak_labels(ax, r, view, st, *above, move=factor(r, view, i, True), color=color, used=used)
+    if results[0].kind == "XRD" and view.phases:
+        _phases(ax, results[0], view, st, *size)
 
 
 def draw_spectrum(ax, items, st: Style, looks=None):
@@ -451,7 +553,7 @@ def draw_depth(ax, model, st: Style, size=None):
     for i, layer in enumerate(model.layers):
         last = i == len(model.layers) - 1
         end = z[-1] if last else top + layer.thickness.value
-        ax.axvspan(top, end, color="#E3E6EA" if last else LAYER_COLORS[i % len(LAYER_COLORS)], lw=0, zorder=0)
+        ax.axvspan(top, end, color="#E3E6EA" if last else LAYER_COLORS[i % len(LAYER_COLORS)], lw=0, zorder=0, gid="band")
         text = plain(pretty(layer.material))
         room = (end - top) / (z[-1] - z[0]) * w_pt
         flat = _text_width(text.replace("$_{", "").replace("}$", ""), fs) + 4 < room
@@ -492,9 +594,9 @@ def draw_phi(axes, items, st: Style, view: View, looks=None, size=None):
             _peak_labels(ax, r, view, st, w_pt, h_pt)
             del ax.xv_top
         text = plain(name)
-        while fs > 5 and _text_width(text, fs) > 0.96 * w_pt:
+        while fs > 5 and _text_width(flat(text), fs) > 0.96 * w_pt:
             fs -= 0.5
-        ax.text(0.02, 1 - 4 / h_pt, text, transform=ax.transAxes, fontsize=fs, color=INK, va="top", ha="left", zorder=30)
+        ax.text(0.02, 1 - 4 / h_pt, text, transform=ax.transAxes, fontsize=fs, color=INK, va="top", ha="left", zorder=30, gid=f"name:{i}")
     a = st.axes.get("phi_y")
     return plain(a.title) if a and a.title else "Intensity (a.u.)"
 
@@ -502,6 +604,7 @@ def draw_phi(axes, items, st: Style, view: View, looks=None, size=None):
 def phi_figure(items, st: Style, view: View, looks=None, fig=None) -> Figure:
     """Stacked phi scans. Without fig: a figure of the exact size of the style"""
     fig = fig or Figure(figsize=st.size_in)
+    fig.set_layout_engine("none")                            # every panel has its place
     w, h = (v * 72 for v in fig.get_size_inches())
     n = len(items)
     left = (st.label_pt * 1.35 + 6 + st.frame_lw) / w
@@ -518,7 +621,7 @@ def phi_figure(items, st: Style, view: View, looks=None, fig=None) -> Figure:
     size = st.label_pt * min(1, 0.96 / long)
     half = min(long, 0.96) / 2
     fig.text((st.label_pt * 0.75 + 2) / w, min(max((1 + bottom - top) / 2, half + 0.01), 0.99 - half), text, rotation=90, ha="center", va="center",
-             fontsize=size, color=INK)
+             fontsize=size, color=INK, gid="axis:phi_y")
     return fig
 
 
@@ -706,13 +809,15 @@ def _text_width(text, size):
     return TextPath((0, 0), text or " ", size=size, prop=FontProperties()).get_extents().width
 
 
-def _occupied(axes, nx=160, ny=120):
-    """Running count of the plot cells that a curve passes through."""
+def _occupied(axes, nx=160, ny=120, texts=False):
+    """Running count of the plot cells that a curve passes through. texts: also those under the labels"""
     grid = np.zeros((nx + 1, ny + 1))
     f = np.linspace(0, 1, 8)[:, None, None]
     for ax in axes:
         if hasattr(ax, "xv_top"):
             grid[1:, 1 + int((1 - ax.xv_top) * ny):] = 1
+        if hasattr(ax, "xv_low"):                          # crystal structures
+            grid[1:, :2 + int(ax.xv_low * ny)] = 1
         for line in ax.get_lines():
             if line.get_gid() == "ref":
                 continue
@@ -725,6 +830,15 @@ def _occupied(axes, nx=160, ny=120):
             p = p[np.isfinite(p).all(axis=1)].astype(int)
             p = p[((p >= 0) & (p < (nx, ny))).all(axis=1)]
             grid[p[:, 0] + 1, p[:, 1] + 1] = 1
+        if texts and ax.texts:
+            size = ax.figure.bbox
+            pen = RendererAgg(int(size.width) + 1, int(size.height) + 1, ax.figure.dpi)
+            for t in ax.texts:
+                if t.get_visible() and t.get_text().strip():
+                    b = t.get_window_extent(pen).transformed(ax.transAxes.inverted())
+                    if b.x1 > 0 and b.x0 < 1 and b.y1 > 0 and b.y0 < 1:
+                        i0, i1, j0, j1 = (int(np.clip(v, 0, 1) * k) for v, k in ((b.x0, nx), (b.x1, nx), (b.y0, ny), (b.y1, ny)))
+                        grid[i0 + 1:i1 + 2, j0 + 1:j1 + 2] = 1
     return grid.cumsum(0).cumsum(1), nx, ny
 
 
@@ -757,19 +871,22 @@ def legend_inside(axes, w_pt, h_pt, st: Style):
     """
     handles, labels = axes[0].get_legend_handles_labels()
     n = len(labels)
-    unit = max(_text_width(t, 10) for t in labels) / 10       # width of the longest name at 1 pt
+    unit = max(_text_width(flat(t), 10) for t in labels) / 10       # width of the longest name at 1 pt
     mx, my = 5 / w_pt, 5 / h_pt
 
     def size(fs, cols):
         return ((cols * (unit + 2.1) + (cols - 1) * 0.8 + 0.4) * fs / w_pt,
                 (-(-n // cols) * 1.24 + 0.4) * fs / h_pt)
 
-    count, spot = _occupied(axes), None
-    top = max(6.0, round(st.tick_pt * 0.85 * 2) / 2)
-    for fs in np.arange(top, 5.9, -0.5):
-        for cols in (1, 2, 3):
-            if cols <= n:
-                spot = _free_spot(count, *size(fs, cols), mx, my)
+    top, spot = max(6.0, round(st.tick_pt * 0.85 * 2) / 2), None
+    for texts in (True, False):                              # best also free of peak labels, otherwise at least free of curves
+        count = _occupied(axes, texts=texts)
+        for fs in np.arange(top, 5.9, -0.5):
+            for cols in (1, 2, 3):
+                if cols <= n:
+                    spot = _free_spot(count, *size(fs, cols), mx, my)
+                if spot:
+                    break
             if spot:
                 break
         if spot:

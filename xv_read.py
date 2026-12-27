@@ -72,6 +72,8 @@ def axis_of(text):
         return "OM"
     if re.search(r"(?<![a-z])phi", t):
         return "PHI"
+    if re.fullmatch(r"z(cradle|axis|drive|stage|scan|position|mm)?", t):
+        return "Z"
     return "CHI" if t == "chi" else ""
 
 
@@ -83,6 +85,8 @@ def name_hint(name):
     words = re.findall(r"omega|(?<![a-z])(?:phi|chi)(?![a-z])", n)
     if axis != "2T" and words:                      # the last one counts: "film-phi_Chi" is the χ scan made to set up a φ scan
         axis = {"omega": "OM"}.get(words[-1], words[-1].upper())
+    if re.search(r"(?<![a-z])z[\s_-]?(scan|cradle)", n):
+        return "Z", "Z"
     if re.search(r"(?<![a-z])xrr(?![a-z])|reflectiv", n):
         return "XRR", axis
     if re.search(r"(?<![a-z])rc(?![a-z])|rocking", n):
@@ -94,6 +98,8 @@ def find_kind(scan):
     hint, axis = name_hint(scan.path.name)
     if not scan.axis:
         scan.axis = axis
+    if scan.axis == "Z":
+        return "Z"
     if scan.axis in ("OM", "CHI"):
         return "RC"
     if scan.axis == "PHI":
@@ -498,7 +504,7 @@ def load_xrdml(path):
             if e.get("name"):
                 meta[f"Diffracted beam: {e.tag}"] = e.get("name")
         code = axis_of(axis) or ("2T" if "2Theta" in pos else "OM")
-        key = {"2T": "2Theta", "OM": "Omega", "PHI": "Phi", "CHI": "Chi"}[code]
+        key = {"2T": "2Theta", "OM": "Omega", "PHI": "Phi", "CHI": "Chi", "Z": "Z"}[code]
         if key not in pos:
             raise DataError(f"The scan axis “{axis}” has no positions in this file.")
         t = points.findtext("commonCountingTime")
@@ -517,6 +523,48 @@ def load_xrdml(path):
 # --------------------------------------------------------------------------
 # Bruker
 # --------------------------------------------------------------------------
+def bruker_optics(root):
+    """Slits, absorber and mirror that the file names"""
+    out, kind = {}, "{http://www.w3.org/2001/XMLSchema-instance}type"
+    for e in root.iter("InfoData"):
+        if not (e.get(kind) or "").startswith("FixedSlit"):
+            continue
+        name, up = e.get("LogicName", ""), e.find("ParentBeringInfo")
+        where = up.get("ObjectPath", "") if up is not None else ""
+        h, thick = (e.find(t) for t in ("Height", "OpticThickness"))
+        if name.lower().startswith(("absorber", "filter")):
+            size = number(thick.get("Value", "")) if thick is not None else None
+            out["Absorber or filter"] = name + (f" ({size:g} mm)" if size else "")
+        elif "PrimaryTrack" in where or "SecondaryTrack/SlitMount" in where:
+            size = number(h.get("Value", "")) if h is not None else None
+            side = "Slit on the tube side" if "PrimaryTrack" in where else "Slit on the detector side"
+            out[side] = "open" if name.lower().startswith("noslit") or not size else f"{size:g} mm"
+    got = [e.get("VisibleName") for e in root.iter("SelectedOptic") if e.get("VisibleName") and e.get("VisibleName") != "Twin_Primary"]
+    if got:
+        out["Mirror or monochromator"] = ", ".join(dict.fromkeys(got))
+    if out:
+        out.setdefault("Slit on the tube side", "not listed in the file")
+    return out
+
+
+def tube_slit(meta):
+    """(height in mm or None, sentence about the slit in front of the sample or "")"""
+    text = meta.get("Slit on the tube side")
+    if text is None:
+        for k, v in meta.items():
+            m = re.fullmatch(r"MEAS_COND_AXIS_NAME-(\d+)", str(k))
+            if m and str(v).lower() == "incident slit":
+                text = meta.get(f"MEAS_COND_AXIS_POSITION-{m[1]}")
+            elif re.fullmatch(r"Axis Incident\s?Slit(Box)?", str(k), re.I):
+                text = v
+    if not text:
+        return None, ""
+    size = number(re.sub(r"\s*mm$", "", str(text)))
+    if size and size < 5:
+        return size, f"The file names a slit of {size:g} mm on the tube side."
+    return None, "The file does not name a slit on the tube side." if "not listed" in str(text) else f"Slit on the tube side in the file: {text}."
+
+
 def load_brml(path):
     out = []
     with zipfile.ZipFile(path) as z:
@@ -560,6 +608,7 @@ def load_brml(path):
                 meta = {"Scan": label.strip(), "Started": root.findtext("TimeStampStarted") or ""}
                 for e in info.iterfind("./ScanAxes/ScanAxisInfo") if info is not None else ():
                     meta[f"{e.get('VisibleName')} from, to, step"] = ", ".join(e.findtext(t) or "" for t in ("Start", "Stop", "Increment"))
+                meta.update(bruker_optics(root))
                 for e in root.iterfind(".//FixedInformation/Drives/InfoData"):
                     p = e.find("Position")
                     if p is not None:

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.5
+
+- XRR layer model: Check model fits the curve again in several ways. It tests a thin surface layer, for example an oxide, and the ± then shows how far the values can be trusted
+- XRR: warnings if the fringes give another thickness than the model, and if the scan starts too close to the critical angle
+- Z scans with two falls, from samples that are smaller than the beam: the first fall is used. A peak of reflected beam before the fall is recognized
+- Comparison plots: the legend keeps away from the peak labels, and peak labels no longer cover each other
+- Manual: all equations and methods, with literature
+
+## 1.4
+
+- Open in Origin: the visible plot is drawn in Origin as an editable graph, with its data in a workbook. Curves, fits, colors, legend, axis titles, ranges, scales and labels are taken over. Needs Origin 2021 or later on the same computer; Origin starts by itself if it is closed
+
+## 1.3
+
+- The program contains no scans at all any more, not even made-up ones for its self-test
+- Compare XRD scans with your own CIF files: calculated peaks of a powder or a film below the scan, table with the differences, fit of the lattice constants. No CIF files come with the program
+- Double-click a legend label, a layer name, the title or an axis title in the plot to change it. Labels are remembered when the same file is opened again
+- XRR layer model: beam height and sample length instead of an angle, with saved setups; the slit in the file is shown if there is one
+- Z scans: middle of the fall and beam height, or top of the hill
+- Subscripts and superscripts in legend labels, for example Al_{2}O_{3}
+- The slits, the absorber and the mirror of Bruker files are in the file header
+
 ## 1.2
 
 - Phi scans: own tab with one panel per layer, order and names of the layers, FWHM, distances and in-plane rotation between the layers
