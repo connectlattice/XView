@@ -15,7 +15,9 @@ import traceback
 from pathlib import Path
 
 LINE = {"-": 0, "--": 1, ":": 2, "-.": 3}                # numbers of the line styles in Origin
-SYMBOL = {"o": 2, "^": 3, "v": 4, "s": 1, "D": 5}
+# numbers of the symbols (LabTalk: set -k) and of what is inside (set -kf; the property symbol.interior counts in another way)
+SYMBOL = {"s": 1, "o": 2, "^": 3, "v": 4, "D": 5, "+": 6, "x": 7, "a": 8, "_": 9, "|": 10, "<": 15, ">": 16, "h": 17, "*": 18, "p": 19}
+INSIDE = {"solid": 0, "open": 1, "dot": 2, "+": 4, "x": 5, "-": 6, "|": 7, "top": 8, "right": 9, "bottom": 10, "left": 11}
 SCALE = {"linear": 1, "log": 2, "sqrt": 11}              # 11: custom formula
 NO_ORIGIN = ("Origin was not found on this computer.\n\nOpen in Origin needs Origin or OriginPro 2021 or later. If it is installed, start Origin once with a "
              "right-click and \"Run as administrator\", close it, and try again.")
@@ -51,6 +53,82 @@ def installed():
         return False
 
 
+def program():
+    """The file of Origin, from the entry that starts it for other programs"""
+    import re
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Origin.ApplicationSI\CLSID") as key:
+        number = winreg.QueryValue(key, None)
+    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{number}\LocalServer32") as key:
+        return Path(re.match(r'\s*"?(.+?\.exe)', winreg.QueryValue(key, None), re.I)[1])
+
+
+def file_version(path):
+    """(10, 1, 0, 178) for Origin 2024 SR1"""
+    import ctypes
+    import struct
+    lib, at, n = ctypes.WinDLL("version"), ctypes.c_void_p(), ctypes.c_uint()
+    data = ctypes.create_string_buffer(lib.GetFileVersionInfoSizeW(str(path), None))
+    lib.GetFileVersionInfoW(str(path), 0, len(data), data)
+    if not lib.VerQueryValueW(data, "\\", ctypes.byref(at), ctypes.byref(n)):
+        return ()
+    high, low = struct.unpack("<II", ctypes.string_at(at.value + 8, 8))
+    return high >> 16, high & 0xFFFF, low >> 16, low & 0xFFFF
+
+
+def running(exe):
+    """How many times this program is open"""
+    import subprocess
+    out = subprocess.run(["tasklist", "/fo", "csv", "/nh", "/fi", f"imagename eq {exe.name}"], stdin=subprocess.DEVNULL, capture_output=True,
+                         creationflags=0x08000000).stdout                # no black window
+    return out.lower().count(exe.name.lower().encode())
+
+
+def main_window(exe):
+    """The window of the running program when it answers, or 0. Not the start picture: that has a fixed size"""
+    import ctypes
+    from ctypes import wintypes as wt
+    user, kernel, found, answer = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32"), [], ctypes.c_size_t()
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    user.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t)]
+
+    def each(window, _):
+        if user.IsWindowVisible(window) and user.IsWindowEnabled(window) and user.GetWindowLongW(window, -16) & 0x40000:
+            number, name, n = wt.DWORD(), ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+            user.GetWindowThreadProcessId(window, ctypes.byref(number))
+            process = kernel.OpenProcess(0x1000, False, number)          # only to ask for its name
+            if process:
+                if kernel.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(n)) and name.value.lower().endswith("\\" + exe.name.lower()):
+                    found.append(window)
+                kernel.CloseHandle(process)
+        return True
+    user.EnumWindows(ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(each), 0)
+    return next((w for w in found if user.SendMessageTimeoutW(w, 0, 0, 0, 2, 2000, ctypes.byref(answer))), 0)
+
+
+def start(note, wait=90.0):
+    """Opens Origin as a double-click does. Started by another program, Origin 2024 (10.1.0) draws a line over every text: a known error
+    of Origin, corrected in 2024b. When this does not work, Origin is started as before"""
+    import subprocess
+    import time
+    try:
+        exe = program()
+        version = file_version(exe)
+        if version >= (10, 1, 5) or running(exe):                        # 2024b and newer, or Origin is open
+            return
+        note(f"starting Origin {'.'.join(map(str, version))}")
+        subprocess.Popen(["explorer.exe", str(exe)])                     # by the desktop, so nothing of this program goes with it
+        end, good = time.monotonic() + wait, 0
+        while good < 3 and time.monotonic() < end:
+            time.sleep(0.5)
+            good = good + 1 if main_window(exe) else 0
+        note("Origin is ready" if good == 3 else "Origin did not show its window")
+    except Exception as err:
+        note(f"start: {type(err).__name__}: {err}")
+
+
 def numbers(values):
     return [float("nan") if v is None else float(v) for v in values]
 
@@ -62,7 +140,7 @@ def fill(sheet, columns, steps):
 
 
 def axis_settings(layer, which, a, steps):
-    other = which + "2"
+    side, other = which, which + "2"                     # ticks and numbers only on the first one
 
     def put(prop, value):
         if value is not None:
@@ -81,29 +159,30 @@ def axis_settings(layer, which, a, steps):
     put(f"{which}.inc", a["step"])
     put(f"{which}.firstTick", a["first"])
     put(f"{which}.minorTicks", a["minor"])
-    put(f"{which}.showAxes", 3)                          # frame on both sides, ticks and numbers only on one
+    put(f"{which}.showAxes", 3)                          # frame on both sides
     put(f"{which}.showLabels", 1 if a["numbers"] else 0)
-    put(f"{which}.ticks", a["ticks"])
+    put(f"{side}.ticks", a["ticks"])
     put(f"{other}.ticks", 0)
-    for name in (which, other):
+    for name in (side, other):
         put(f"{name}.thickness", a["frame"])
         put(f"{name}.tickthickness", a["tick_width"])
         put(f"{name}.mtickthickness", a["tick_width"] * 0.75)
-    put(f"{which}.label.pt", a["size"])
-    steps.try_(f"{which} axis, font", layer.lt_exec, f"layer.{which}.label.font=font(Arial);")
+    put(f"{side}.label.pt", a["size"])
+    steps.try_(f"{which} axis, font", layer.lt_exec, f"layer.{side}.label.font=font(Arial);")
     if a["scale"] == "log":
-        put(f"{which}.label.numFormat", 2)               # powers of ten
+        put(f"{side}.label.numFormat", 2)                # powers of ten
     got = [steps.try_("read back", layer.get_float, f"{which}.{p}") for p in ("from", "to", "type", "inc")]
-    steps.note(f"{which} axis: wanted {a['from']:.6g} to {a['to']:.6g}, {a['scale']}, step {a['step']}; Origin has {got}")
+    steps.note(f"{side} axis: wanted {a['from']:.6g} to {a['to']:.6g}, {a['scale']}, step {a['step']}; Origin has {got}")
 
 
-def text_settings(op, label, t, steps):
+def text_settings(layer, label, t, steps):
     what = f"text {t['text'][:30]!r}"
 
     def put(prop, value):
         steps.try_(f"{what}, {prop}", label.set_float, prop, value)
     steps.try_(what, setattr, label, "text", t["text"])
-    steps.try_(f"{what}, font", lambda: label.set_int("font", op.lt_int("font(Arial)")))
+    # as a script, by the name of the font: its number is another one on every computer
+    steps.try_(f"{what}, font", lambda: layer.lt_exec(f"{label.name}.font=font(Arial);"))
     put("fsize", t["size"])
     steps.try_(f"{what}, color", setattr, label, "color", t["color"])
     if t.get("rotate"):
@@ -115,15 +194,18 @@ def text_settings(op, label, t, steps):
         put("y", t["y"])
 
 
-def draw_layer(op, layer, data, source, steps):
+def draw_layer(layer, data, source, steps):
     """source: [(sheet, number of the x column), ...], one per curve"""
-    for prop, value in (("unit", 1), *zip(("left", "top", "width", "height"), data["box"])):
-        steps.try_(f"layer {prop}", layer.set_float, prop, value)
-    for prop in ("fixed", "factor"):                     # sizes in real points
+    steps.try_("layer to the front", layer.activate)
+    for prop in ("fixed", "factor"):                     # Fixed Factor 1: letters and lines in real points
         steps.try_(f"layer {prop}", layer.set_float, prop, 1)
+    for prop, value in (("unit", 4), *zip(("left", "top", "width", "height"), data["box"])):                # 4: mm
+        steps.try_(f"layer {prop}", layer.set_float, prop, value)
+    got = [steps.try_("read back", layer.get_float, p) for p in ("unit", "left", "top", "width", "height", "fixed", "factor")]
+    steps.note(f"frame: wanted {data['box'][2]:.4g} x {data['box'][3]:.4g} mm; Origin has unit, left, top, width, height, fixed, factor {got}")
     plots = []
     for c, (sheet, col) in zip(data["curves"], source):
-        p = steps.try_(f"curve {c['name']}", lambda: layer.add_plot(sheet, col + 1, col, type="s" if c["symbol"] else "l"))
+        p = steps.try_(f"curve {c['name']}", lambda: layer.add_plot(sheet, col + 1, col, type="l" if not c["symbol"] else "y" if c["line"] else "s"))
         if not p:
             steps.failed.append(f"curve {c['name']}")
             steps.note(f"NOT DRAWN  {c['name']}")
@@ -132,16 +214,24 @@ def draw_layer(op, layer, data, source, steps):
         steps.try_(f"color of {c['name']}", setattr, p, "color", c["color"])
         if c["symbol"]:
             steps.try_("symbol", setattr, p, "symbol_kind", SYMBOL.get(c["symbol"], 2))
-            steps.try_("symbol", setattr, p, "symbol_interior", 1)
+            steps.try_("inside of the symbol", p.set_cmd, f"-kf {INSIDE.get(c['inside'], 0)}")
             steps.try_("symbol", setattr, p, "symbol_size", c["size"])
-        else:
+            steps.try_("edge of the symbol", p.set_cmd, f"-kh {c['edge']}")          # percent of its radius
+            if c["line"] or c["every"] > 1:                                          # also "-skip 1": without it the line stops short of every symbol
+                steps.try_("number of symbols", p.set_cmd, f"-skip {c['every']}")
+        if c["line"]:
             steps.try_(f"line of {c['name']}", p.set_cmd, f"-w {round(500 * c['width'])}", f"-d {LINE.get(c['style'], 0)}")
     if data["curves"] and not plots:
         raise Problem("Origin opened, but it did not draw any curve.")
     steps.try_("speed mode off", layer.lt_exec, "speedmode sm:=off;")
     for which in "xy":
         axis_settings(layer, which, data[which], steps)
-    steps.try_("tick length", layer.set_float, "tickL", 10 * max(data["x"]["tick_length"], data["y"]["tick_length"]))
+    length = max(data["x"]["tick_length"], data["y"]["tick_length"])
+    steps.try_("tick length", layer.set_float, "tickL", length)               # points (Origin 2024). The manual says 0.1 points: then ten times as much
+    got = steps.try_("read back", layer.get_float, "x.ticklength")
+    if got and 0 < got < length / 5:                                          # below zero: this Origin does not know the setting
+        steps.try_("tick length", layer.set_float, "tickL", 10 * length)
+    steps.note(f"ticks: wanted {length:.3g} pt; Origin has {got}")
     for which, name in (("x", "XB"), ("y", "YL")):
         t, label = data[which]["title"], steps.try_("axis title", layer.label, name)
         if t is None:
@@ -152,21 +242,26 @@ def draw_layer(op, layer, data, source, steps):
             steps.try_("axis title", setattr, layer.axis(which), "title", t["text"])
             label = steps.try_("axis title", layer.label, name)
         if label:
-            text_settings(op, label, t, steps)
+            text_settings(layer, label, t, steps)
     old, legend = steps.try_("legend", layer.label, "Legend"), data["legend"]
     if legend is None:
         if old:
             steps.try_("legend away", old.remove)
     else:
-        rows = "\n".join(f"\\l({plots.index(c) + 1}) {c['legend']}" for c in sorted((c for c in plots if c["legend"]), key=lambda c: c["order"]))
-        label = old or steps.try_("legend", layer.add_label, rows)
+        rows = [(c["order"], f"\\l({plots.index(c) + 1}) {c['legend']}") for c in plots if c["legend"]]
+        rows = [text for _, text in sorted(rows)]
+        n = -(-len(rows) // max(1, legend["columns"]))   # rows of the legend, filled column by column
+        rows = "\n".join("   ".join(rows[i::n]) for i in range(n))
+        if not old:                                      # layers after the first have none. -s: \\l( ) becomes the line of the curve
+            steps.try_("legend", layer.lt_exec, "label -s -n Legend x;")
+        label = old or steps.try_("legend", layer.label, "Legend") or steps.try_("legend", layer.add_label, rows)
         if label:
-            text_settings(op, label, {**legend, "text": rows}, steps)
+            text_settings(layer, label, {**legend, "text": rows}, steps)
             steps.try_("legend frame", label.set_int, "background", 0)
     for t in data["texts"]:
         label = steps.try_(f"text {t['text'][:30]!r}", layer.add_label, t["text"])
         if label:
-            text_settings(op, label, t, steps)
+            text_settings(layer, label, t, steps)
 
 
 def build(op, job, steps):
@@ -196,13 +291,21 @@ def build(op, job, steps):
             raise Problem("Origin opened, but it did not make a new graph.")
         made.append(graph.name)
         steps.try_("graph to the front", graph.activate)
+        keep = steps.try_("read back", graph.get_float, "kar")
+        steps.try_("page, any shape", graph.set_float, "kar", 0)                         # with "Keep aspect ratio" the height changes the width again
+        size = []
         for side, dots in (("width", "resx"), ("height", "resy")):
-            steps.try_(f"page {side}", lambda: graph.set_float(side, page[side] / 25.4 * (graph.get_float(dots) or 600)))
+            per_inch = steps.try_("read back", graph.get_float, dots) or 600
+            steps.try_(f"page {side}", graph.set_float, side, page[side] / 25.4 * per_inch)
+            size.append((steps.try_("read back", graph.get_float, side) or 0) / per_inch)
+        steps.note(f"page: wanted {page['width'] / 25.4:.4g} x {page['height'] / 25.4:.4g} inch; Origin has {size[0]:.4g} x {size[1]:.4g}")
+        if keep:
+            steps.try_("page, as before", graph.set_float, "kar", keep)
         at = 0
         for i, data in enumerate(page["layers"]):
             layer = graph[0] if i == 0 else graph.add_layer(0)
             n = len(data["curves"])
-            draw_layer(op, layer, data, source[at:at + n], steps)
+            draw_layer(layer, data, source[at:at + n], steps)
             at += n
         steps.note(f"graph {graph.name}: {len(page['layers'])} layers, {at} curves")
         steps.try_("refresh", graph.lt_exec, "doc -uw;")
@@ -222,6 +325,7 @@ def send(job, op=None):
             if not installed():
                 raise Problem(NO_ORIGIN)
             import originpro as op
+            start(steps.note)
             steps.note("connecting")
             op.attach()                                  # an open Origin, or a new one
         op.lt_exec("sec -poc;")                          # wait until it is ready

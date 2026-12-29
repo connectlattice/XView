@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Shahbaz Afzal and the XView contributors
-"""Color palettes for plots with several curves. The lists follow the ones in Origin."""
+"""Color palettes for plots with several curves. The lists follow the ones in Origin; Nature (NPG) follows the R package ggsci."""
 from __future__ import annotations
 
 import colorsys
@@ -9,6 +9,7 @@ import re
 # name: colors. Palettes in GRADIENTS run smoothly from one end to the other.
 PALETTES = {k: ["#" + c for c in v.split()] for k, v in {
     "Default": "1F5FA8 C4401F 009E73 CC79A7 8A6D00 56B4E9 5B3A8E 6B7280",
+    "Nature (NPG)": "E64B35 4DBBD5 00A087 3C5488 F39B7F 8491B4 91D1C2 DC0000 7E6148 B09C85",
     "Classic": "000000 FF0000 00FF00 0000FF 00FFFF FF00FF FFFF00 808000 000080 800080 800000 008000 008080 0000A0 "
                "FF8000 8000FF FF0080 FFFFFF C0C0C0 808080 FFFF80 80FFFF FF80FF 404040",
     "Color4Line": "515151 F14040 1A6FDF 37AD6B B177DE CC9900 00CBCC 7D4E4E 8E8E00 FB6501 6699CC 6FB802",

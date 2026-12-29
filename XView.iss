@@ -26,6 +26,8 @@ MinVersion=10.0
 WizardStyle=modern
 SetupIconFile=xview.ico
 WizardSmallImageFile=assets\installer.bmp
+; Left side of the last page: logo, name and department. One file per screen scale (100 to 250 %)
+WizardImageFile=assets\installer_side_100.bmp,assets\installer_side_125.bmp,assets\installer_side_150.bmp,assets\installer_side_200.bmp,assets\installer_side_250.bmp
 UninstallDisplayIcon={app}\XView.exe
 UninstallDisplayName=XView
 Compression=lzma2/max

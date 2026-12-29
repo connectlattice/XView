@@ -19,6 +19,7 @@ Analyze and plot XRD, XRR, rocking curves and phi scans.</p>
 - **Compare with your own CIF files:** calculated peaks for powders and films, with the change of the lattice constants
 - **Smooth** noisy scans. The measured points are never changed
 - **Compare** many files with offset, normalization, color palettes and exact axis ranges
+- **Graph properties**: line, scatter or line + symbol with the symbols of Origin, colors and axes in one window
 - **Export** figures as TIFF, JPG or PNG up to 1000 dpi, PDF, SVG or PowerPoint, and clean data for Origin
 - **Open in Origin**: the visible plot as an editable graph in Origin 2021 or later, with its data in a workbook
 

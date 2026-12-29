@@ -386,13 +386,14 @@ class Origin(unittest.TestCase):
     def test_a_comparison_arrives_with_data_colors_names_and_ranges(self):
         fake, xo, pp, xs, op, items = self.send()
         view = pp.View("log", offset=2, refs=(("A 1", 2.6),), all_refs=True)
-        fig = pp.compare_figure(items, pp.Style(), view, [("#112233", "-"), ("#445566", "--")])
+        fig = pp.compare_figure(items, pp.Style(frame=True), view, [("#112233", "-"), ("#445566", "--")])
         page = xo.describe(fig, "Films", "Plot", ["Film 1", "Film 2"])
         out = xs.send({"name": "XView: Films", "pages": [page], "sheets": []}, op)
         self.assertTrue(out["ok"], out["error"] + out["log"])
         self.assertEqual(out["failed"], [], out["log"])
         graph, layer = fake.APP.Pages[-1], fake.APP.Pages[-1].Layers[0]
-        self.assertAlmostEqual(graph.props["width"] / 600 * 25.4, 80, 3)
+        self.assertAlmostEqual(graph.props["width"] / 600, 4.092, 2)
+        self.assertAlmostEqual(graph.props["height"] / 600, 3.252, 2)
         self.assertEqual(layer.props["y.type"], 2)
         self.assertEqual(layer.props["y.showLabels"], 0)              # moved curves have no numbers
         self.assertAlmostEqual(layer.props["x.from"], items[0][1].x[0], 6)
@@ -404,6 +405,36 @@ class Origin(unittest.TestCase):
         rows = texts["Legend"].split("\n")
         self.assertEqual([r.split(") ", 1)[1] for r in rows], ["Film\\-(1)", "Film\\-(2)"])
         self.assertIs(layer.DataPlots[int(rows[0][3]) - 1], first)
+
+    def test_every_plot_has_the_same_format(self):
+        """Frame 80 x 60 mm, titles 18 pt, numbers 12 pt, Arial, ticks inside with their real length"""
+        fake, xo, pp, xs, op, items = self.send()
+        st, r = pp.Style(frame=True), items[0][1]
+        figs = [pp.scan_figure(r, st, pp.View(scale)) for scale in ("log", "lin", "sqrt")] + [pp.compare_figure(items, st, pp.View("log", offset=1))]
+        for fig in figs:
+            page = xo.describe(fig, "A", "Plot", ["A"])
+            out = xs.send({"name": "A", "pages": [page], "sheets": []}, op)
+            self.assertEqual((out["ok"], out["failed"]), (True, []), out["log"])
+            graph, layer = fake.APP.Pages[-1], fake.APP.Pages[-1].Layers[0]
+            p = layer.props
+            self.assertEqual([round(p[k], 6) for k in ("unit", "width", "height", "fixed", "factor")], [4, 80, 60, 1, 1])
+            self.assertAlmostEqual(p["tickL"], 4.2)
+            self.assertEqual((p["x.label.pt"], p["y.label.pt"], p["x.ticks"]), (12, 12, 1))
+            self.assertEqual([layer.GraphObjects(n).props["fsize"] for n in ("XB", "YL")], [18, 18])
+            self.assertAlmostEqual(graph.props["height"] / 600, 3.252, 2)
+            self.assertTrue(0 < p["left"] and p["left"] + p["width"] < graph.props["width"] / 600 * 25.4)
+
+    def test_lines_and_symbols_arrive(self):
+        fake, xo, pp, xs, op, items = self.send()
+        for mark, kind, want in ((pp.Mark("scatter", "s", "open", size=6), "s", {"symbol.kind": 1, "kf": 1}),
+                                 (pp.Mark("both", "^", "solid", size=5, every=4), "y", {"symbol.kind": 3, "kf": 0, "skip": 4, "w": 750}),
+                                 (pp.Mark("both", every=1), "y", {"symbol.kind": 2, "skip": 1})):
+            page = xo.describe(pp.compare_figure(items, pp.Style(frame=True, marks={"xrd": mark}), pp.View()), "A", "Plot", ["A", "B"])
+            out = xs.send({"name": "A", "pages": [page], "sheets": []}, op)
+            self.assertEqual((out["ok"], out["failed"]), (True, []), out["log"])
+            for p in fake.APP.Pages[-1].Layers[0].DataPlots:
+                self.assertEqual(({k: p.props.get(k) for k in want}, p.props["symbol.size"]), (want, mark.size))
+                self.assertEqual(p.kind if isinstance(p.kind, str) else kind, kind)
 
     def test_zoom_and_square_root_arrive(self):
         fake, xo, pp, xs, op, items = self.send()
@@ -437,6 +468,87 @@ class Origin(unittest.TestCase):
         self.assertIn("older than 2021", xs.send({"name": "", "pages": [], "sheets": []}, op)["error"])
         if sys.platform != "win32":
             self.assertIn("Windows", xs.send({"name": "", "pages": [], "sheets": []})["error"])
+
+
+class Graph(unittest.TestCase):
+    """The window Graph properties"""
+    @classmethod
+    def setUpClass(cls):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import app
+        cls.a, cls.q = app, app.QApplication.instance() or app.QApplication([])
+        cls.d = tempfile.TemporaryDirectory()
+        cls.ini = str(Path(cls.d.name) / "s.ini")
+        cls.w = cls.window()
+        cls.w.add_files(sorted(p for p in made_up.write(cls.d.name) if not p.stem.startswith("Zscan")), remember=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.w.close()
+        cls.d.cleanup()
+
+    @classmethod
+    def window(cls):
+        return cls.a.Main(cls.a.QSettings(cls.ini, cls.a.QSettings.IniFormat))
+
+    def tab(self, key):
+        self.w.tabs.setCurrentIndex([k for k, _ in self.a.TABS].index(key))
+        self.w.refresh_plot()
+        return [x for ax in self.w.visible_plot().fig.axes for x in ax.get_lines() if x.get_gid() == "data"]
+
+    def test_all_files_or_one_file(self):
+        g = self.w.graph
+        data = self.tab("XRD")
+        self.assertEqual({x.xv_symbol for x in data}, {("", "")})             # the usual look: lines
+        self.w.open_graph()
+        g.put(plot="both", symbol="s", fill="open")
+        self.assertEqual({(x.xv_symbol, x.get_linestyle()) for x in self.tab("XRD")}, {(("s", "open"), "-")})
+        g.put(each=True)
+        self.assertEqual(len({x.xv_symbol for x in self.tab("XRD")}), len(data))
+        self.assertEqual({x.xv_symbol for x in self.tab("XRR")}, {("", "")})  # every type has its own
+        self.tab("XRD")
+        g.present(0, self.w.active_kind("XRD")[1])
+        g.put(plot="scatter", symbol="*")
+        lines = self.tab("XRD")
+        self.assertEqual(sorted(x.get_linestyle() for x in lines).count("None"), 1)
+        other = self.window()                                                  # the next start
+        self.assertEqual(other.marks, self.w.marks)
+        other.close()
+        g.curve.setCurrentIndex(0)
+        g.reset()
+        self.assertEqual(({x.xv_symbol for x in self.tab("XRD")}, self.w.marks, [e.mark for e in self.w.active_kind("XRD")]), ({("", "")}, {}, [{}] * len(data)))
+
+    def test_rocking_curve_points_and_fit(self):
+        self.w.files.selectRow(next(i for i, e in enumerate(self.w.entries) if e.kind == "RC"))
+        self.assertEqual({x.get_linestyle() for x in self.tab("scan")}, {"None"})
+        fits = [x for ax in self.w.visible_plot().fig.axes for x in ax.get_lines() if x.get_gid() is None]
+        self.assertTrue(fits and all(x.get_linestyle() == "-" for x in fits))
+        self.w.open_graph()
+        self.assertTrue(self.w.graph.isVisible())
+        self.w.graph.close()
+
+    def test_damaged_settings_are_ignored(self):
+        for text in ("", "x", "[]", '{"xrd": {"size": -3}}', '{"xrd": {"symbol": "?"}}', '{"no": {}}', '{"xrr": {"other": 1}}'):
+            self.assertEqual(self.a.read_marks(text), {})
+
+    def test_every_tab_has_the_window_and_every_symbol_can_be_drawn(self):
+        for key, plot in self.w.plots.items():
+            self.assertTrue(plot.bar.graph.toolTip().startswith("Graph properties"))
+        for shape in (*self.a.pp.SHAPES, *self.a.pp.STROKES):
+            for fill in self.a.pp.FILLS:
+                self.assertFalse(self.a.symbol_icon(shape, fill).isNull())
+
+
+class Setup(unittest.TestCase):
+    def test_pictures_of_the_installer(self):
+        from PIL import Image
+        line = next(x for x in (ROOT / "XView.iss").read_text(encoding="utf-8").splitlines() if x.startswith("WizardImageFile="))
+        files = [ROOT / f.replace("\\", "/") for f in line.split("=")[1].split(",")]
+        self.assertEqual(len(files), 5)
+        for f in files:
+            with Image.open(f) as im:
+                self.assertEqual((im.format, im.mode), ("BMP", "RGB"))
 
 
 if __name__ == "__main__":

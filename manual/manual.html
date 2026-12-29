@@ -183,7 +183,7 @@ sub, sup { font-size: 70%; line-height: 0 }
 
 <h1 class="page" id="rc">9&ensp;Rocking curves</h1>
 <figure class="w55"><img src="img/rocking.png"><figcaption>Gauss fit and the chosen function, with FWHM in degrees and arcsec.</figcaption></figure>
-<p>Click <b class="ui">Rocking curve fit…</b> (Ctrl+G) to choose the function and to see the residual.</p>
+<p>Click <b class="ui">Rocking curve fit…</b> (Ctrl+J) to choose the function and to see the residual.</p>
 <figure class="w80"><img src="img/rocking_fit.png"><figcaption>The fit window. The gray limits are automatic.</figcaption></figure>
 <table class="keep"><tr><th>Function</th><th>Use it for</th></tr><tr><td>Gauss</td><td>peaks without wide tails, for example from the tilt of many grains</td></tr><tr><td>Lorentz</td><td>sharp peaks with wide tails</td></tr>
 <tr><td>Pseudo-Voigt</td><td>most films: a mixture of both</td></tr><tr><td>Voigt</td><td>the exact form of that mixture</td></tr><tr><td>Pearson VII</td><td>tails between both, in another form</td></tr><tr><td>Asymmetric pseudo-Voigt</td><td>peaks with one steeper side</td></tr></table>
@@ -209,12 +209,19 @@ sub, sup { font-size: 70%; line-height: 0 }
 <h2>Change a text in the plot</h2><p><b>Double-click it:</b> a legend label, a layer name, the title, or the title of the x or y axis. Type the new text and press Enter. Esc leaves it as it was, and an empty field brings the automatic text back.</p>
 <figure class="w80"><img src="img/edit.png"><figcaption>A layer name of a phi scan is being changed. Only this layer changes.</figcaption></figure>
 <ul><li><code>H_{2}O</code> gives a subscript, <code>cm^{-1}</code> a superscript.</li><li>XView remembers the labels when you open the same file again. The file itself is not changed.</li></ul>
+<h2>Graph properties</h2><p>Click the graph with the gear beside the magnifier, or press Ctrl+G. One window has lines, symbols, colors and axes of the visible plot, and every change shows at once.</p>
+<figure class="w80"><img src="img/graph_plot.png"><figcaption>Line + symbol, with another symbol for every curve.</figcaption></figure>
+<div class="two"><figure><img src="img/graph.png"></figure><figure><img src="img/symbols.png"></figure></div>
+<ul><li><b>Type:</b> line, scatter or line + symbol for the measured data. Fits stay lines.</li>
+<li><b>Symbol:</b> the table has the symbols of Origin. Size and edge are in points.</li>
+<li><b>Symbols at:</b> on a line, <b>Automatic</b> draws only so many symbols that they do not touch.</li>
+<li><b>Curve:</b> change all files of this type together, or only one. A right-click on a file and <b class="ui">Line and symbol…</b> does the same.</li></ul>
 <h2>Axes</h2>
-<figure><img src="img/axes.png"><figcaption>Click Axes… next to the scale.</figcaption></figure>
+<figure class="w80"><img src="img/axes.png"><figcaption>The page Axes. An orange dot on the icon means that you changed an axis of this plot.</figcaption></figure>
 <ul><li><b>Title:</b> your own text for the x and the y axis.</li>
 <li><b>Major ticks, Minor ticks:</b> In, Out or None, for each axis.</li><li><b>From, To, Increment:</b> empty means automatic. <b class="ui">Use zoomed view</b> takes the present view.</li>
 <li>Titles and ticks are kept for the next time and used in exported figures. Ranges are not kept.</li></ul>
-<h2>Colors and legend</h2><p>Click a color in the file list to change one curve, or choose a palette. <b class="ui">Settings → My palettes…</b> makes your own. Labels can also be changed by a right-click on a row.</p>
+<h2>Colors and legend</h2><p>Click a color in the file list to change one curve, or choose a palette on the page <b class="ui">Colors</b> of Graph properties. <b class="ui">Settings → My palettes…</b> makes your own. Labels can also be changed by a right-click on a row.</p>
 
 <h1 class="page" id="export">12&ensp;Export figures and data</h1>
 <figure><img src="img/export.png"><figcaption>The preview shows the figure as it will be saved.</figcaption></figure>
@@ -223,7 +230,8 @@ sub, sup { font-size: 70%; line-height: 0 }
 <h2>Open in Origin</h2>
 <p>If Origin or OriginPro 2021 or later is on the same PC, <b class="ui">Open in Origin</b> draws the visible plot there. Origin starts by itself if it is closed, which can take half a minute. In an open Origin, a new workbook and a new graph are added to your project.</p>
 <ul><li>The graph can be changed like any Origin graph. Its numbers are in the workbook.</li>
-<li>Curves, fits, colors, legend, axis titles, ranges and scales are taken over. Size, text size and line width are those of the Export window.</li>
+<li>Curves, fits, colors, legend, axis titles, ranges and scales are taken over. Lines and symbols are those of Graph properties.</li>
+<li>The format is always the same: a frame of 80 × 60 mm, Arial, axis titles 18 pt and numbers 12 pt.</li>
 <li>Texts can sit a little differently, because Origin places them in its own way.</li></ul>
 
 <h1 class="page" id="calc">13&ensp;Equations and methods</h1>

@@ -22,9 +22,16 @@ Desktop program for X-ray diffraction (XRD), X-ray reflectivity (XRR), rocking c
 - **Peak labels** writes the position at every peak, in the *Scan* tab and in the XRD and phi scan tabs.
 - **Reference lines…** marks the peaks of known materials. A line is shown only if the scan has a peak within the distance that you set there. Make it larger for strained or alloyed films. Si, STO and BFO are listed by surface, so Si (100) and Si (111) stay apart. Own lines are typed as `34.42 ZnO 002; 42.91 MgO 200`, with 2θ for Cu Kα1. *Show all lines* draws them without a peak too.
 - **Double-click** in an XRD scan (tab *Scan*) adds a peak, or removes one that is already found. *Analysis → Find peaks automatically again* undoes this.
-- **Axes…** sets title, range, increment, and major and minor ticks (in, out or none) of both axes. In titles and labels, `H_{2}O` gives a subscript and `cm^{-1}` a superscript. Click a color in the file list to change the color of one curve.
 
 XView remembers these settings for each type of scan.
+
+## Graph properties
+
+Click the graph with the gear beside the magnifier, or press Ctrl+G. The window belongs to the visible plot, and every change shows at once. An orange dot on the icon means that you changed an axis of this plot.
+
+- **Lines and symbols:** draw the measured data as line, scatter or line + symbol. Choose the symbol from the table of Origin's symbols, its size and edge, the line width, and at how many points a symbol is drawn. *Another symbol for every curve* helps in black and white print. *Curve* changes all files of this type together or only one; a right-click on a file and *Line and symbol…* does the same. Fits stay lines. Every type of scan has its own settings.
+- **Colors:** in a comparison the palette, *Spread* (spaces the colors evenly over the palette, good for a series) and *Reverse*; in the tab *Scan* the colors of data and fit. Click a color in the file list to change one curve.
+- **Axes:** title, range, increment, and major and minor ticks (in, out or none). In titles and labels, `H_{2}O` gives a subscript and `cm^{-1}` a superscript.
 
 ## Open in Origin
 
@@ -33,7 +40,8 @@ XView remembers these settings for each type of scan.
 - It needs Origin or OriginPro 2021 or later on the same computer. XView works without it as well.
 - The graph is a normal Origin graph: every curve, color, text and axis can be changed there. Its numbers are in the workbook, in the sheet *Plot*; the sheets *Measured* hold the measured data and the fits.
 - Curves, fits, reference lines, lines of crystal structures, colors, legend, axis titles, ranges and scales are taken over. If you zoomed in, Origin shows the same part.
-- Size, text size and line width are those of the Export window.
+- The format is always the same: a frame of 80 × 60 mm, Arial, axis titles 18 pt and numbers 12 pt. The page gets wider only for long numbers. Phi scans of several layers share one frame of this size.
+- Lines, symbols and colors are those of Graph properties.
 - Texts can sit a little differently, because Origin places them in its own way.
 - If something looks wrong, Help → Details of the last plot in Origin shows what XView asked for.
 
@@ -55,7 +63,7 @@ Open **CIF…** above the XRD plot (Ctrl+F), or drop a CIF file on the window. X
 
 ## Rocking curve fit
 
-Open **Rocking curve fit…** (Ctrl+G).
+Open **Rocking curve fit…** (Ctrl+J).
 
 - **Function:** Gauss, Lorentz, pseudo-Voigt, Voigt, Pearson VII or asymmetric pseudo-Voigt, with one or two peaks and a constant or sloping background.
 - **Values:** type a value to keep it fixed, tick it to fit it again. Limits are typed as `0.5 – 2`. *Use for all ticked* gives the same fixed values and limits to all ticked rocking curves.
@@ -106,7 +114,7 @@ Select an XRR curve and click **Layer model…** (or press Ctrl+L).
 - **File:** export, remove from the list, exit
 - **Import:** files, a whole folder, recent files
 - **Edit:** copy the results table or the plot, legend text, colors
-- **View:** tabs (Ctrl+1 to Ctrl+6), axes, reset zoom, reference lines
+- **View:** tabs (Ctrl+1 to Ctrl+6), graph properties, axes, reset zoom, reference lines
 - **Analysis:** peaks and baseline, rocking curve fit, compare with CIF, Z scan, XRR layer model and report, smoothing
 - **Tools:** calculator (2θ, d and q, lattice constant, crystallite size, thickness from fringes, density from the critical angle), file header
 - **Settings:** type and wavelength, diffractometer (instrument width, Kα2, counts per second), palettes, reset

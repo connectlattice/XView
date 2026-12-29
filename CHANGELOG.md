@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6
+
+- Graph properties: one window for lines, symbols, colors and axes, with its icon beside the magnifier in every tab (Ctrl+G). It takes the place of the button Axes… and the color fields above the plot. The rocking curve fit now has the shortcut Ctrl+J
+- Measured curves as line, scatter or line + symbol, with the symbols of Origin, for all files of a type or for one file
+- Open in Origin always gives the same format: a frame of 80 × 60 mm, Arial, axis titles 18 pt and numbers 12 pt
+- Open in Origin, repaired for Origin 2024: ticks have the right length, numbers stand next to the axes, no line runs over the texts, no gaps between lines and symbols, and filled symbols are filled
+- New color template: Nature (NPG)
+- The setup shows the XView logo on its last page
+
 ## 1.5
 
 - XRR layer model: Check model fits the curve again in several ways. It tests a thin surface layer, for example an oxide, and the ± then shows how far the values can be trusted

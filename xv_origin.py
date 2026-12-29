@@ -30,21 +30,29 @@ def _color(c):
     return to_hex([1 - a + a * v for v in (r, g, b)])
 
 
-def _style(line):
-    if line.get_linestyle() in ("-", ":", "-."):
-        return line.get_linestyle()
-    return "--"
-
-
-def _middle(t, ax, seen):
-    """Middle of a text in the numbers of the axes"""
-    b = t.get_window_extent(seen)
-    x, y = ax.transData.inverted().transform(((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2))
+def _middle(t, ax, seen, size=0.0, turn=0.0):
+    """Middle of a text or legend in the numbers of the axes. size, turn: of the letters. Origin takes the middle of the line, with
+    the room above the letters, so its letters stand 0.06 of their size lower than here"""
+    b, up, a = t.get_window_extent(seen), 0.06 * size * ax.figure.dpi / 72, np.radians(turn)
+    x, y = ax.transData.inverted().transform(((b.x0 + b.x1) / 2 - up * np.sin(a), (b.y0 + b.y1) / 2 + up * np.cos(a)))
     return {"x": float(x), "y": float(y)} if np.isfinite((x, y)).all() else {"x": None, "y": None}
 
 
 def _text(t, ax, seen, **more):
-    return {"text": rich(t.get_text()), "size": float(t.get_fontsize()), "color": _color(t.get_color()), "rotate": float(t.get_rotation()), **_middle(t, ax, seen), **more}
+    return {"text": rich(t.get_text()), "size": float(t.get_fontsize()), "color": _color(t.get_color()), "rotate": float(t.get_rotation()),
+            **_middle(t, ax, seen, t.get_fontsize(), t.get_rotation()), **more}
+
+
+def _every(line, ax):
+    """1: a symbol at every point, 5: at one of five points. Evenly spaced symbols become the same number of symbols"""
+    n = line.get_markevery()
+    if not isinstance(n, float):
+        return n or 1
+    p = line.get_transform().transform(np.column_stack(line.get_data()).astype(float))
+    p = p[np.isfinite(p).all(axis=1)]
+    a, b = ax.transAxes.transform([[0, 0], [1, 1]])
+    symbols = np.hypot(*np.diff(p, axis=0).T).sum() / np.hypot(*(b - a)) / n
+    return max(1, round(len(p) / max(1, symbols)))
 
 
 def _curves(ax, name):
@@ -64,9 +72,10 @@ def _curves(ax, name):
             continue
         label = str(line.get_label())
         auto = label.startswith("_")
-        points = line.get_marker() not in ("None", "", " ", None) and line.get_linestyle() in ("None", "", " ")
-        c = {"color": _color(line.get_color()), "width": float(line.get_linewidth()), "style": "-" if points else _style(line),
-             "symbol": str(line.get_marker()) if points else "", "size": float(line.get_markersize()), "legend": "", "order": 0}
+        (symbol, inside), style, size = getattr(line, "xv_symbol", ("", "")), line.get_linestyle(), float(line.get_markersize())
+        joined = style not in ("None", "", " ")
+        c = {"color": _color(line.get_color()), "width": float(line.get_linewidth()), "line": joined, "style": style if style in ("-", ":", "-.") else "--",
+             "symbol": symbol, "size": size, "inside": inside, "edge": min(100, round(200 * line.get_markeredgewidth() / size)), "every": _every(line, ax), "legend": "", "order": 0}
         if line.get_gid() == "ref":
             key = c["color"], c["width"], c["style"], label if re.match(r"_[A-Z]", label) else ""
             if key in groups:
@@ -93,7 +102,7 @@ def _curves(ax, name):
     edges = [v for v in edges if ax.get_xlim()[0] < v < ax.get_xlim()[1]]
     if edges:                                            # colored layers: thin lines between them
         lo, hi = ax.get_ylim()
-        out.append({"color": pp.GRAY, "width": 0.75, "style": "--", "symbol": "", "size": 0.0, "legend": "", "order": 0, "name": "Layer borders",
+        out.append({"color": pp.GRAY, "width": 0.75, "line": True, "style": "--", "symbol": "", "size": 0.0, "inside": "", "edge": 0, "every": 1, "legend": "", "order": 0, "name": "Layer borders",
                     "x": [w for v in edges for w in (v, v, None)][:-1], "y": [w for _ in edges for w in (float(lo), float(hi), None)][:-1],
                     "xname": head["x"][0], "xunit": head["x"][1], "yname": head["y"][0], "yunit": head["y"][1]})
     if pp.has_legend(ax):                                # the order of the legend, not the one of drawing
@@ -116,6 +125,8 @@ def _axis(ax, which, seen):
     between = 0
     if len(major) > 1 and len(minor):
         between = int(max(((minor > a * (1 + 1e-9) if a > 0 else minor > a + 1e-12) & (minor < b - abs(b) * 1e-9)).sum() for a, b in zip(major, major[1:])))
+        if kind == "log":                                # Origin counts them in every decade, also where a number is left out
+            between = min(between, 8)
     ticks = 0
     if len(major) and big.get(side, True) and big.get("length", 1) > 0:
         ticks += {"in": 1, "out": 2, "inout": 3}[big.get("direction", "in")]
@@ -142,6 +153,7 @@ def describe(fig, name, sheet, names, limits=None):
     canvas.draw()
     seen = canvas.get_renderer()
     full = fig.bbox
+    w, h = (float(v) * 25.4 for v in fig.get_size_inches())
     layers = []
     for ax, title in zip(axes, names):
         b = ax.get_window_extent(seen)
@@ -156,18 +168,15 @@ def describe(fig, name, sheet, names, limits=None):
             texts.append(_text(ax.title, ax, seen))
         legend = ax.get_legend()
         if legend is not None:
-            box = legend.get_window_extent(seen)
-            x, y = ax.transData.inverted().transform(((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2))
-            legend = {"size": float(legend.get_texts()[0].get_fontsize()), "color": pp.INK, "x": float(x), "y": float(y)}
-        layers.append({"box": [100 * (b.x0 - full.x0) / full.width, 100 * (full.y1 - b.y1) / full.height, 100 * b.width / full.width, 100 * b.height / full.height],
+            legend = {"size": float(legend.get_texts()[0].get_fontsize()), "color": pp.INK, "columns": int(getattr(legend, "_ncols", 1)), **_middle(legend, ax, seen)}
+        layers.append({"box": [w * (b.x0 - full.x0) / full.width, h * (full.y1 - b.y1) / full.height, w * b.width / full.width, h * b.height / full.height],     # mm
                        "x": _axis(ax, "x", seen), "y": _axis(ax, "y", seen), "curves": _curves(ax, title), "texts": texts, "legend": legend})
     for f, own in ((fig, axes), *((s, [a for a in s.axes]) for s in fig.subfigs)):       # titles that belong to the whole page or to one panel of it
         for t in f.texts:
             if t.get_visible() and t.get_text().strip() and own and own[len(own) // 2] in axes:
                 ax = own[len(own) // 2]
                 layers[axes.index(ax)]["texts"].append(_text(t, ax, seen))
-    w, h = fig.get_size_inches()
-    return {"name": name, "sheet": sheet, "width": w * 25.4, "height": h * 25.4, "layers": layers}
+    return {"name": name, "sheet": sheet, "width": w, "height": h, "layers": layers}
 
 
 def measured(columns):
